@@ -9,7 +9,7 @@ Tauri 2 + React + Rust, dati in SQLite in locale. Nessun server: i token
 restano nel portachiavi di sistema e le chiamate a GitHub e Asana partono dalla
 macchina.
 
-Versione **1.0.0**. Decisioni di progetto e modello dati in
+Versione **1.1.0**. Decisioni di progetto e modello dati in
 [PROPOSTA.md](PROPOSTA.md).
 
 ---
@@ -17,7 +17,7 @@ Versione **1.0.0**. Decisioni di progetto e modello dati in
 ## Installazione
 
 ```bash
-sudo apt install ./Odalabtis_1.0.0_amd64.deb
+sudo apt install ./Odalabtis_1.1.0_amd64.deb
 ```
 
 Il pacchetto si genera con `npm run tauri build -- --bundles deb` e finisce in

@@ -218,7 +218,7 @@ si possono aggiungere allo stesso modo.
 | M0 | Scheletro: impostazioni (token GitHub/Asana nel keyring, import da `gh`, workspace, cadenza), collegamento task ↔ PR con ricerca task, rilevamento PR collegate dalla descrizione, scheduler con ETag, diff label/stato → registro Attività | **fatto** |
 | M1 | Progetti (repo + sub repo + progetto Asana), label scaricate da GitHub, regole per label compare/sparisce, azioni pianificate ed eseguite con ritentativi, modalità prova, archivio automatico, icona | **fatto** |
 | M2 | Creazione task Asana dall'app, scelta PR da "le mie PR aperte", PR collegate a mano, regole sui cambi di stato, campi custom non enum | |
-| M3 | Tray, avvio automatico, notifiche desktop, build Windows/macOS via GitHub Actions | |
+| M3 | Tray, avvio automatico, notifiche desktop (fatte nella 1.1.0), build Windows/macOS via GitHub Actions | |
 
 ---
 
