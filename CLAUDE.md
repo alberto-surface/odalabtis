@@ -30,6 +30,8 @@ npm run tauri build -- --bundles deb    # pacchetto .deb
 - Log tecnico e pulizia per anzianità in `applog.rs`; scrivere nel log non
   fa mai fallire chi chiama. Da `commands.rs` usare `log(&db, …)` solo
   senza tenere il lock del DB (il Mutex non è rientrante).
+- Notifiche desktop in `notify.rs` (`summary` puro e testato, `send`):
+  una per giro, inviata da `poller::run` dopo il report.
 - Le azioni Asana si pianificano in `poller::ingest` (stessa transazione
   dell'evento) e si eseguono in `actions.rs` a fine giro.
 - Migrazioni in `db.rs`: solo nuove voci numerate, mai modificare le
