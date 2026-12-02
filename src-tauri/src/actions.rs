@@ -3,12 +3,13 @@
 
 use crate::applog;
 use crate::asana::client as asana;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::rules::Action;
 use crate::store;
 use crate::Db;
 use chrono::Utc;
 use serde_json::json;
+use std::collections::HashSet;
 
 #[derive(Debug, Default)]
 pub struct ExecReport {
@@ -19,10 +20,37 @@ pub struct ExecReport {
 pub async fn execute_pending(http: &reqwest::Client, token: &str, db: &Db) -> AppResult<ExecReport> {
     let pending = store::pending_actions(&*db.conn()?)?;
     let mut report = ExecReport::default();
+    // Tasks found deleted in this run: their remaining actions were failed
+    // in bulk by mark_task_missing and must not be sent.
+    let mut missing: HashSet<String> = HashSet::new();
     for a in pending {
+        if missing.contains(&a.task_gid) {
+            continue;
+        }
         let res = execute(http, token, &a.task_gid, &a.action).await;
+        let task = a.task_name.as_deref().unwrap_or(&a.task_gid).to_string();
+
+        // A 404/400 may mean the task is gone, or something else is (the
+        // section of "Sposta in sezione"), or come from a proxy. Only
+        // Asana's own answer about the task settles it.
+        if let Err(AppError::Asana { status: 400 | 404, .. }) = &res {
+            if let Ok(false) = asana::task_exists(http, token, &a.task_gid).await {
+                let conn = db.conn()?;
+                let (links, failed) = store::mark_task_missing(&conn, &a.task_gid, &Utc::now().to_rfc3339())?;
+                applog::error(
+                    &conn,
+                    "asana",
+                    format!(
+                        "«{task}» non esiste più su Asana: {links} collegamenti segnati, {failed} azioni in attesa annullate"
+                    ),
+                );
+                missing.insert(a.task_gid.clone());
+                report.failed += failed as u32;
+                continue;
+            }
+        }
+
         let conn = db.conn()?;
-        let task = a.task_name.as_deref().unwrap_or(&a.task_gid);
         match res {
             Ok(()) => {
                 store::mark_action_done(&conn, a.id, &Utc::now().to_rfc3339())?;

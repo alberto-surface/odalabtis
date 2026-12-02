@@ -5,6 +5,7 @@
 
 use crate::actions;
 use crate::applog;
+use crate::notify;
 use crate::diff;
 use crate::error::{AppError, AppResult};
 use crate::github::client::{self as gh, Fetched};
@@ -132,11 +133,26 @@ pub async fn run(app: &AppHandle) -> AppResult<PollReport> {
     };
 
     poller.update(app, |s| s.running = true);
+    let since = app.state::<Db>().conn().and_then(|c| store::max_event_id(&c)).unwrap_or(i64::MAX);
     let result = run_inner(app).await;
+    let mut notification = None;
     if let Ok(conn) = app.state::<Db>().conn() {
         match &result {
-            Ok(r) => log_report(&conn, r),
+            Ok(r) => {
+                log_report(&conn, r);
+                if config::get_settings(&conn).map(|s| s.notifications).unwrap_or(false) {
+                    let events = store::events_after(&conn, since).unwrap_or_default();
+                    notification = notify::summary(&events, r.archived);
+                }
+            }
             Err(e) => applog::error(&conn, "controllo", format!("Controllo interrotto: {e}")),
+        }
+    }
+    if let Some((title, body)) = notification {
+        if let Err(e) = notify::send(app, &title, &body) {
+            if let Ok(conn) = app.state::<Db>().conn() {
+                applog::warn(&conn, "notifiche", format!("Notifica non mostrata: {e}"));
+            }
         }
     }
     let now = Utc::now();
@@ -346,7 +362,12 @@ pub fn ingest(
                         state: &snap.state,
                         previous_state: c.previous().unwrap_or(""),
                     };
-                    match rules::resolve(&action, &ctx, f.asana_project_gid.as_deref()) {
+                    let resolved = if f.task_missing {
+                        Err(store::TASK_MISSING.to_string())
+                    } else {
+                        rules::resolve(&action, &ctx, f.asana_project_gid.as_deref())
+                    };
+                    match resolved {
                         Ok(Some(resolved)) => {
                             store::insert_action(&tx, event_id, &f.task_gid, &resolved, dry_run, now)?;
                             out.actions += 1;
@@ -585,5 +606,32 @@ mod tests {
         assert!(by_task("2").action_status.is_none());
         assert_eq!(by_task("3").action_status.as_deref(), Some("failed"));
         assert!(by_task("3").action_error.as_deref().unwrap().contains("progetto Asana"));
+    }
+
+    #[test]
+    fn links_with_a_missing_task_record_but_do_not_send() {
+        use crate::projects::{save_project, save_rules, ProjectData, Rule};
+        use crate::refs::RepoRef;
+        use crate::rules::Action;
+
+        let conn = db::memory();
+        let repo = RepoRef::new("acme", "api");
+        let pid = save_project(&conn, None, &ProjectData { name: "App", main: &repo, subs: &[], asana_projects: &[] }, "t0")
+            .unwrap();
+        save_rules(&conn, pid, &[Rule { label: "qa".into(), on: "added".into(), action: Action::Complete }], "t0").unwrap();
+        config::write(&conn, "dry_run", "false").unwrap();
+
+        let pr_id = store::upsert_pr_ref(&conn, &PrRef::new("acme", "api", 1)).unwrap();
+        let task = AsanaTask { gid: "9".into(), name: "T".into(), permalink_url: None, completed: false };
+        store::create_link(&conn, pr_id, &task, "t0").unwrap();
+        store::mark_task_missing(&conn, "9", "t0").unwrap();
+
+        ingest(&conn, &store::get_pr(&conn, pr_id).unwrap(), &pull(&[], "open", ""), None, "t1").unwrap();
+        let out = ingest(&conn, &store::get_pr(&conn, pr_id).unwrap(), &pull(&["qa"], "open", ""), None, "t2").unwrap();
+        assert_eq!(out, IngestOutcome { events: 1, actions: 1 });
+        assert!(store::pending_actions(&conn).unwrap().is_empty(), "nothing to send");
+        let ev = &store::list_events(&conn, 1).unwrap()[0];
+        assert_eq!(ev.action_status.as_deref(), Some("failed"));
+        assert_eq!(ev.action_error.as_deref(), Some(store::TASK_MISSING));
     }
 }

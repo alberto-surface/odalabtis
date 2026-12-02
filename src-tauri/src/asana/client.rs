@@ -103,6 +103,36 @@ async fn request<T: DeserializeOwned>(
     Err(AppError::msg("Asana continua a rispondere 429"))
 }
 
+/// Does the task exist? Ok(false) only when Asana itself says it doesn't:
+/// a 404 carrying Asana's JSON error body. A 404 from anything in between
+/// (proxy, captive portal, an error page) has no such body and is an
+/// error, never a "deleted"; so are network failures.
+pub async fn task_exists(http: &reqwest::Client, pat: &str, gid: &str) -> AppResult<bool> {
+    let path = format!("/tasks/{gid}");
+    let resp = http
+        .get(format!("{BASE}{path}"))
+        .bearer_auth(pat)
+        .header("Accept", "application/json")
+        .query(&[("opt_fields", "gid")])
+        .send()
+        .await?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+    let text = resp.text().await?;
+    let from_asana = serde_json::from_str::<ErrorEnvelope>(&text)
+        .map(|e| !e.errors.is_empty())
+        .unwrap_or(false);
+    if status.as_u16() == 404 && from_asana {
+        return Ok(false);
+    }
+    Err(AppError::Asana {
+        status: status.as_u16(),
+        message: format!("verifica del task non conclusiva [{path}]"),
+    })
+}
+
 pub async fn get<T: DeserializeOwned>(
     http: &reqwest::Client,
     pat: &str,

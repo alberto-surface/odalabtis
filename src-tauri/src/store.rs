@@ -81,6 +81,8 @@ pub struct LinkView {
     pub created_at: String,
     pub archived_at: Option<String>,
     pub task: TaskRef,
+    /// When Asana confirmed the task no longer exists; None normally.
+    pub task_missing_at: Option<String>,
     /// The Asana project the task is followed in, chosen by the user among
     /// the project's: where "Sposta in sezione" takes its section.
     pub asana_project: Option<AsanaRef>,
@@ -100,6 +102,8 @@ pub struct Follower {
     pub role: String,
     pub task_gid: String,
     pub asana_project_gid: Option<String>,
+    /// Asana confirmed the task is gone: plan nothing that would be sent.
+    pub task_missing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -258,10 +262,10 @@ pub fn is_main_pr(conn: &Connection, pr_id: i64) -> AppResult<bool> {
 /// Tracked links that care about this PR, and in which role.
 pub fn links_for_pr(conn: &Connection, pr_id: i64) -> AppResult<Vec<Follower>> {
     let mut stmt = conn.prepare(
-        "SELECT id, 'main', asana_task_gid, asana_project_gid FROM links
+        "SELECT id, 'main', asana_task_gid, asana_project_gid, task_missing_at IS NOT NULL FROM links
          WHERE pr_id = ?1 AND active = 1 AND archived_at IS NULL
          UNION ALL
-         SELECT l.id, 'related', l.asana_task_gid, l.asana_project_gid
+         SELECT l.id, 'related', l.asana_task_gid, l.asana_project_gid, l.task_missing_at IS NOT NULL
          FROM link_related lr JOIN links l ON l.id = lr.link_id
          WHERE lr.pr_id = ?1 AND l.active = 1 AND l.archived_at IS NULL
          ORDER BY 1",
@@ -273,6 +277,7 @@ pub fn links_for_pr(conn: &Connection, pr_id: i64) -> AppResult<Vec<Follower>> {
                 role: r.get(1)?,
                 task_gid: r.get(2)?,
                 asana_project_gid: r.get(3)?,
+                task_missing: r.get(4)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -399,11 +404,12 @@ struct LinkRow {
     task: TaskRef,
     pr_id: i64,
     asana_project: Option<AsanaRef>,
+    task_missing_at: Option<String>,
 }
 
 const LINK_COLS: &str = "id, active, created_at, archived_at, \
                          asana_task_gid, asana_task_name, asana_permalink, pr_id, \
-                         asana_project_gid, asana_project_name";
+                         asana_project_gid, asana_project_name, task_missing_at";
 
 fn link_row(r: &Row) -> rusqlite::Result<LinkRow> {
     Ok(LinkRow {
@@ -417,6 +423,7 @@ fn link_row(r: &Row) -> rusqlite::Result<LinkRow> {
             (Some(gid), name) => Some(AsanaRef { gid, name: name.unwrap_or_default() }),
             _ => None,
         },
+        task_missing_at: r.get(10)?,
     })
 }
 
@@ -432,6 +439,7 @@ fn link_view(conn: &Connection, r: LinkRow) -> AppResult<LinkView> {
         created_at: r.created_at,
         archived_at: r.archived_at,
         task: r.task,
+        task_missing_at: r.task_missing_at,
         asana_project: r.asana_project,
         project,
         pr,
@@ -481,8 +489,11 @@ pub fn set_link_asana_project(conn: &Connection, link_id: i64, project: Option<&
 /// the task they were for. Returns how many pending actions moved.
 pub fn change_link_task(conn: &Connection, link_id: i64, task: &AsanaTask) -> AppResult<usize> {
     let tx = conn.unchecked_transaction()?;
+    // A new task is a fresh start: whatever was missing was the old one.
     let res = tx.execute(
-        "UPDATE links SET asana_task_gid = ?2, asana_task_name = ?3, asana_permalink = ?4 WHERE id = ?1",
+        "UPDATE links SET asana_task_gid = ?2, asana_task_name = ?3, asana_permalink = ?4,
+                          task_missing_at = NULL
+         WHERE id = ?1",
         params![link_id, task.gid, task.name, task.permalink_url],
     );
     match res {
@@ -694,6 +705,18 @@ pub fn insert_event(conn: &Connection, e: &NewEvent, now: &str) -> AppResult<i64
     Ok(conn.last_insert_rowid())
 }
 
+pub fn max_event_id(conn: &Connection) -> AppResult<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+}
+
+/// Events written after `id`, oldest first: what one run found.
+pub fn events_after(conn: &Connection, id: i64) -> AppResult<Vec<EventView>> {
+    let mut all = list_events(conn, 1000)?;
+    all.retain(|e| e.id > id);
+    all.reverse();
+    Ok(all)
+}
+
 pub fn list_events(conn: &Connection, limit: u32) -> AppResult<Vec<EventView>> {
     let mut stmt = conn.prepare(
         "SELECT e.id, e.at, e.kind, e.value, e.previous, e.role, e.link_id,
@@ -762,6 +785,36 @@ pub fn insert_action(
             now
         ],
     )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------- missing tasks
+
+/// Asana confirmed `task_gid` is gone: flags every link on it (a task can
+/// be linked to several PRs) and fails at once its actions still waiting,
+/// since retrying can't bring it back. Returns (links flagged, actions
+/// failed).
+pub fn mark_task_missing(conn: &Connection, task_gid: &str, now: &str) -> AppResult<(usize, usize)> {
+    let tx = conn.unchecked_transaction()?;
+    let links = tx.execute(
+        "UPDATE links SET task_missing_at = ?2 WHERE asana_task_gid = ?1 AND task_missing_at IS NULL",
+        params![task_gid, now],
+    )?;
+    let actions = tx.execute(
+        "UPDATE actions SET status = 'failed', attempts = attempts + 1, error = ?2
+         WHERE task_gid = ?1 AND status = 'pending'",
+        params![task_gid, TASK_MISSING],
+    )?;
+    tx.commit()?;
+    Ok((links, actions))
+}
+
+pub const TASK_MISSING: &str =
+    "il task non esiste più su Asana: scegline un altro da «Modifica» o elimina il collegamento";
+
+/// The task turned out to exist after all (restored from Asana's trash).
+pub fn clear_task_missing(conn: &Connection, link_id: i64) -> AppResult<()> {
+    conn.execute("UPDATE links SET task_missing_at = NULL WHERE id = ?1", [link_id])?;
     Ok(())
 }
 
@@ -908,7 +961,8 @@ mod tests {
                 link_id: link,
                 role: "related".into(),
                 task_gid: "10".into(),
-                asana_project_gid: None
+                asana_project_gid: None,
+                task_missing: false,
             }]
         );
         assert_eq!(unfetched_related(&conn, link).unwrap().len(), 1);
@@ -1137,5 +1191,42 @@ mod tests {
         remove_related(&conn, link, hand, NOW).unwrap();
         assert!(get_link(&conn, link).unwrap().excluded.is_empty());
         assert!(remove_related(&conn, link, hand, NOW).is_err());
+    }
+
+    #[test]
+    fn missing_task_flags_links_and_fails_its_pending_actions() {
+        let conn = db::memory();
+        let a = upsert_pr_ref(&conn, &PrRef::new("acme", "api", 1)).unwrap();
+        let b = upsert_pr_ref(&conn, &PrRef::new("acme", "web", 2)).unwrap();
+        // The same task on two PRs, another task elsewhere.
+        let l1 = create_link(&conn, a, &task("10"), NOW).unwrap();
+        let l2 = create_link(&conn, b, &task("10"), NOW).unwrap();
+        let l3 = create_link(&conn, b, &task("11"), NOW).unwrap();
+        let ev = |link: i64, pr: i64| {
+            insert_event(
+                &conn,
+                &NewEvent { link_id: link, pr_id: pr, role: "main", kind: "label_added", value: "x", previous: None },
+                NOW,
+            )
+            .unwrap()
+        };
+        insert_action(&conn, ev(l1, a), "10", &Action::Complete, false, NOW).unwrap();
+        insert_action(&conn, ev(l2, b), "10", &Action::Reopen, false, NOW).unwrap();
+        insert_action(&conn, ev(l3, b), "11", &Action::Complete, false, NOW).unwrap();
+
+        assert_eq!(mark_task_missing(&conn, "10", NOW).unwrap(), (2, 2));
+        assert_eq!(mark_task_missing(&conn, "10", NOW).unwrap(), (0, 0), "idempotent");
+        let pending = pending_actions(&conn).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_gid, "11");
+        assert!(get_link(&conn, l1).unwrap().task_missing_at.is_some());
+        assert!(get_link(&conn, l3).unwrap().task_missing_at.is_none());
+        assert!(links_for_pr(&conn, a).unwrap()[0].task_missing);
+
+        clear_task_missing(&conn, l1).unwrap();
+        assert!(get_link(&conn, l1).unwrap().task_missing_at.is_none());
+        // Changing task clears the flag too.
+        change_link_task(&conn, l2, &task("12")).unwrap();
+        assert!(get_link(&conn, l2).unwrap().task_missing_at.is_none());
     }
 }

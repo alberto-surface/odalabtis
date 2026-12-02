@@ -259,6 +259,14 @@ pub const MIGRATIONS: &[(i64, &str)] = &[(
     DELETE FROM label_rules WHERE action LIKE '%"type":"move_section"%';
     UPDATE state_rules SET action = '{"type":"noop"}' WHERE action LIKE '%"type":"move_section"%';
     "#,
+), (
+    8,
+    r#"
+    -- Set when Asana itself confirmed the link's task no longer exists
+    -- (404 with Asana's own error body on GET /tasks/{gid}). While set,
+    -- actions for the link are recorded as failed instead of being sent.
+    ALTER TABLE links ADD COLUMN task_missing_at TEXT;
+    "#,
 )];
 
 pub fn open(path: &Path) -> AppResult<Connection> {

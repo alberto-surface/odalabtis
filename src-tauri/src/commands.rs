@@ -423,6 +423,29 @@ pub fn set_link_asana_project(id: i64, asana_project_gid: String, db: State<'_, 
     store::get_link(&conn, id)
 }
 
+/// For a link flagged "task eliminato": asks Asana again. If the task is
+/// back (restored from the trash) the flag goes and its name and link are
+/// refreshed; if Asana still says it doesn't exist, the flag stays.
+#[tauri::command]
+pub async fn recheck_link_task(
+    id: i64,
+    db: State<'_, Db>,
+    http: State<'_, Http>,
+    secrets: State<'_, Secrets>,
+) -> AppResult<LinkView> {
+    let token = secrets.token(Service::Asana)?;
+    let gid = store::get_link(&*db.conn()?, id)?.task.gid;
+    if !asana::task_exists(&http.0, &token, &gid).await? {
+        return Err(AppError::msg("Asana conferma che il task non esiste più"));
+    }
+    let task = fetch_asana_task(&http.0, &token, &gid).await?;
+    let conn = db.conn()?;
+    store::clear_task_missing(&conn, id)?;
+    store::change_link_task(&conn, id, &task)?;
+    applog::info(&conn, "collegamenti", format!("«{}» di nuovo disponibile su Asana", task.name));
+    store::get_link(&conn, id)
+}
+
 /// 1. Points the link at another Asana task (searched or pasted).
 #[tauri::command]
 pub async fn change_link_task(
@@ -574,11 +597,12 @@ pub fn update_settings(
         &conn,
         "impostazioni",
         format!(
-            "Controllo {} ogni {} min, modalità prova {}, conservazione {} giorni",
+            "Controllo {} ogni {} min, modalità prova {}, conservazione {} giorni, notifiche {}",
             if after.poll_enabled { "attivo" } else { "spento" },
             after.poll_minutes,
             if after.dry_run { "attiva" } else { "spenta" },
-            after.retention_days
+            after.retention_days,
+            if after.notifications { "attive" } else { "spente" }
         ),
     );
     // A shorter retention takes effect now, not at tomorrow's cleanup.
@@ -586,6 +610,16 @@ pub fn update_settings(
         applog::purge_older_than_days(&conn, after.retention_days)?;
     }
     Ok(after)
+}
+
+#[tauri::command]
+pub fn test_notification(app: AppHandle) -> AppResult<()> {
+    crate::notify::send(
+        &app,
+        "Odalabtis: notifica di prova",
+        "Le notifiche funzionano: qui compariranno i cambiamenti trovati dai controlli.",
+    )
+    .map_err(AppError::msg)
 }
 
 #[tauri::command]

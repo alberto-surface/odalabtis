@@ -14,6 +14,8 @@ pub struct AppSettings {
     pub dry_run: bool,
     /// Log lines and Attività events older than this are deleted.
     pub retention_days: u32,
+    /// A desktop notification at the end of a run that found changes.
+    pub notifications: bool,
 }
 
 pub fn read(conn: &Connection, key: &str) -> AppResult<Option<String>> {
@@ -62,6 +64,7 @@ pub fn get_settings(conn: &Connection) -> AppResult<AppSettings> {
             .clamp(MIN_POLL_MINUTES, MAX_POLL_MINUTES),
         dry_run: read_bool(conn, "dry_run", true),
         retention_days: read_u32(conn, "retention_days", 30).clamp(1, MAX_RETENTION_DAYS),
+        notifications: read_bool(conn, "notifications", true),
     })
 }
 
@@ -78,6 +81,7 @@ pub fn update_settings(conn: &Connection, s: &AppSettings) -> AppResult<()> {
     }
     write(conn, "poll_enabled", &s.poll_enabled.to_string())?;
     write(conn, "retention_days", &s.retention_days.to_string())?;
+    write(conn, "notifications", &s.notifications.to_string())?;
     write(conn, "poll_minutes", &s.poll_minutes.to_string())?;
     write(conn, "dry_run", &s.dry_run.to_string())?;
     Ok(())
@@ -95,19 +99,21 @@ mod tests {
         assert_eq!(s.poll_minutes, 10);
         assert!(s.dry_run, "a new install starts in modalità prova");
         assert_eq!(s.retention_days, 30);
+        assert!(s.notifications, "on by default");
     }
 
     #[test]
     fn rejects_out_of_range_interval() {
         let conn = crate::db::memory();
-        let bad = AppSettings { poll_enabled: true, poll_minutes: 0, dry_run: true, retention_days: 30 };
+        let bad = AppSettings { poll_enabled: true, poll_minutes: 0, dry_run: true, retention_days: 30, notifications: true };
         assert!(update_settings(&conn, &bad).is_err());
-        let ok = AppSettings { poll_enabled: false, poll_minutes: 5, dry_run: false, retention_days: 7 };
+        let ok = AppSettings { poll_enabled: false, poll_minutes: 5, dry_run: false, retention_days: 7, notifications: false };
         update_settings(&conn, &ok).unwrap();
         let s = get_settings(&conn).unwrap();
         assert!(!s.poll_enabled);
         assert_eq!(s.poll_minutes, 5);
         assert!(!s.dry_run);
         assert_eq!(s.retention_days, 7);
+        assert!(!s.notifications);
     }
 }

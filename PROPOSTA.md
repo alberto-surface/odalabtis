@@ -111,6 +111,7 @@ Migrazione 5: `logs(at, level 'info'|'warn'|'error', source, message)`,
 Migrazione 6: `link_related_excluded(link_id, pr_id)`.
 Migrazione 7: `project_asana_projects(project_id, asana_project_gid, name, position)`
 al posto delle colonne su `projects`; `links.asana_project_gid/name`.
+Migrazione 8: `links.task_missing_at`.
 
 Gli eventi sono **per collegamento** e non per PR, perché è l'unità su cui
 agiranno le regole: la stessa label su una PR condivisa aggiorna due task
@@ -150,6 +151,8 @@ riallineamento successivo non la rimette.
 | D8 | Log? | Due registri: **Attività** (cambi delle PR e azioni Asana) e **Log** tecnico (errori GitHub/Asana, azioni eseguite o fallite, archiviazioni, collegamenti, progetti, impostazioni). Un controllo senza novità non scrive nulla. Entrambi si cancellano dopo **N giorni** (default 30), all'avvio e una volta al giorno; gli eventi con un'azione ancora in attesa non vengono mai cancellati. |
 | D9 | Collegamenti modificabili? | Sì: cambio del task Asana (le azioni in attesa lo seguono, quelle eseguite no), PR collegate aggiunte a mano, PR collegate tolte (se citate nella descrizione restano "escluse" e si possono rimettere). La PR principale **non** si cambia: si elimina e si ricrea il collegamento. |
 | D10 | Progetti Asana (rivede D4) | Un progetto dell'app (es. Gescat) spazia su **più progetti Asana**. Il progetto Asana del **collegamento** si sceglie **sempre a mano** tra quelli del progetto (preselezionato se è uno solo; modificabile da «Modifica»). «Sposta in sezione» ha **una sezione per progetto Asana** («non spostare» ammesso); scegliendone una, gli altri progetti si precompilano con la sezione dallo stesso nome. «Imposta campo» offre i campi a tendina di tutti i progetti (i campi sono dello workspace). |
+| D11 | Task Asana eliminato? | Nessuna verifica periodica. Quando un'azione fallisce con 404/400 si chiede ad Asana `GET /tasks/{gid}`: il task è "eliminato" **solo** se la risposta è un 404 con il corpo d'errore JSON di Asana (non un proxy, non la rete). Allora i collegamenti con quel task vengono segnati (`links.task_missing_at`), le azioni in attesa falliscono subito e le nuove vengono registrate come fallite senza invio. Si sblocca cambiando task o con «Verifica di nuovo». |
+| D12 | Notifiche desktop? | Sì, attive di default e disattivabili: **una per controllo** che trova cambiamenti (o archivia collegamenti), mai una per evento. Righe raggruppate per task e PR, al massimo 5, poi «…e altri N». Le azioni fatte dall'utente nell'app non notificano. |
 | D6 | Quando smette di essere seguito un collegamento? | Quando **tutte** le sue PR (principale + collegate) sono mergiate o chiuse va in **archivio** e non viene più controllato. Finché non lo sono resta in corso, con lo stato di ogni PR e il conteggio "n/m concluse". |
 
 ### Flusso

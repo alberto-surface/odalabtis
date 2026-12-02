@@ -84,6 +84,9 @@ Variabili dei commenti: `{label}` `{pr}` `{pr_title}` `{pr_url}` `{repo}`
 - **Modalità prova**: attiva di default. Le azioni compaiono in Attività
   ma non vengono eseguite su Asana.
 - **Conservazione** di log e attività: N giorni, default 30.
+- **Notifiche desktop**: attive di default. Una notifica per controllo, solo
+  se ha trovato cambiamenti, con una riga per task e PR (al massimo 5).
+  «Prova notifica» verifica che il sistema le mostri.
 
 ## Uso
 
@@ -103,6 +106,13 @@ Variabili dei commenti: `{label}` `{pr}` `{pr_title}` `{pr_url}` `{repo}`
   l'azione Asana che ha prodotto, con il suo stato: *prova*, *in attesa*,
   *eseguita*, *fallita*. Le azioni che falliscono vengono ritentate fino a 5
   volte.
+- **Task eliminato su Asana**: quando un'azione fallisce con 404/400, l'app
+  chiede ad Asana se il task esiste ancora. Solo se Asana stessa risponde che
+  non esiste, il collegamento viene segnato e le sue azioni vengono
+  registrate come fallite senza essere inviate. Un 404 che non viene da Asana,
+  per esempio da un proxy, e gli errori di rete restano errori normali e
+  vengono ritentati. Dalla scheda: «Modifica» per scegliere un altro task
+  oppure «Verifica di nuovo» se l'hai ripristinato dal cestino di Asana.
 - **Log**: errori GitHub e Asana, azioni eseguite, archiviazioni, modifiche
   a collegamenti, progetti e impostazioni.
 

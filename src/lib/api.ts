@@ -36,6 +36,7 @@ export const api = {
   listLinks: (archived = false) => invoke<Link[]>("list_links", { archived }),
   changeLinkTask: (id: number, taskGid: string) =>
     invoke<Link>("change_link_task", { id, taskGid }),
+  recheckLinkTask: (id: number) => invoke<Link>("recheck_link_task", { id }),
   addRelatedPr: (id: number, pr: string) => invoke<Link>("add_related_pr", { id, pr }),
   removeRelatedPr: (id: number, prId: number) => invoke<Link>("remove_related_pr", { id, prId }),
   restoreRelatedPr: (id: number, prId: number) =>
@@ -55,6 +56,7 @@ export const api = {
 
   updateSettings: (settings: AppSettings) =>
     invoke<AppSettings>("update_settings", { settings }),
+  testNotification: () => invoke<void>("test_notification"),
   runPollNow: () => invoke<PollReport>("run_poll_now"),
 
   listProjects: () => invoke<Project[]>("list_projects"),

@@ -212,7 +212,10 @@ function LinkCard({ link, onChanged }: { link: Link; onChanged: () => void }) {
     <article className={`card ${link.active && !archived ? "" : "paused"}`}>
       <header className="card-head">
         <span className="tag asana">Asana</span>
-        <button className="linkish task-name" onClick={() => open(link.task.permalink_url)}>
+        <button
+          className={`linkish task-name ${link.task_missing_at ? "strike" : ""}`}
+          onClick={() => open(link.task.permalink_url)}
+        >
           {link.task.name}
         </button>
         {link.asana_project ? (
@@ -255,6 +258,25 @@ function LinkCard({ link, onChanged }: { link: Link; onChanged: () => void }) {
           {confirming ? "Conferma" : "Elimina"}
         </button>
       </header>
+      {link.task_missing_at && (
+        <div className="notice error-notice">
+          <strong>Il task non esiste più su Asana</strong> (verificato {time(link.task_missing_at)}). Le
+          azioni per questo collegamento vengono registrate in Attività ma non inviate. Scegli un altro
+          task da «Modifica», elimina il collegamento, oppure, se l'hai ripristinato dal cestino di
+          Asana,{" "}
+          <button
+            className="ghost small"
+            onClick={() =>
+              act(async () => {
+                await api.recheckLinkTask(link.id);
+                toast("success", "Il task è di nuovo disponibile");
+              })
+            }
+          >
+            Verifica di nuovo
+          </button>
+        </div>
+      )}
       {editing && <TaskEditor link={link} onChanged={onChanged} />}
       <PrLine pr={link.pr} onChanged={onChanged} />
       {editing ? (

@@ -252,7 +252,9 @@ function PollSettings({ status, onChanged }: { status: AppStatus; onChanged: () 
   const [minutes, setMinutes] = useState(status.settings.poll_minutes);
   const [dryRun, setDryRun] = useState(status.settings.dry_run);
   const [retention, setRetention] = useState(status.settings.retention_days);
+  const [notifications, setNotifications] = useState(status.settings.notifications);
   const dirty =
+    notifications !== status.settings.notifications ||
     enabled !== status.settings.poll_enabled ||
     minutes !== status.settings.poll_minutes ||
     dryRun !== status.settings.dry_run ||
@@ -265,6 +267,7 @@ function PollSettings({ status, onChanged }: { status: AppStatus; onChanged: () 
         poll_minutes: minutes,
         dry_run: dryRun,
         retention_days: retention,
+        notifications,
       });
       toast("success", "Impostazioni salvate");
       onChanged();
@@ -315,6 +318,23 @@ function PollSettings({ status, onChanged }: { status: AppStatus; onChanged: () 
         <span className="muted small">
           le azioni vengono registrate in Attività ma non eseguite su Asana
         </span>
+      </div>
+      <div className="row">
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={notifications}
+            onChange={(e) => setNotifications(e.target.checked)}
+          />
+          Notifiche desktop
+        </label>
+        <span className="muted small">una per controllo, quando trova cambiamenti</span>
+        <button
+          className="ghost small"
+          onClick={() => api.testNotification().catch((e) => toast("error", String(e), 6000))}
+        >
+          Prova notifica
+        </button>
       </div>
       <div className="row">
         <label>Conserva log e attività per</label>

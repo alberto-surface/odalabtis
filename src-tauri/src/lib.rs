@@ -7,6 +7,7 @@ mod db;
 mod diff;
 mod error;
 mod github;
+mod notify;
 mod poller;
 mod projects;
 mod refs;
@@ -44,6 +45,7 @@ impl Secrets {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let db_path = data_dir.join("odalabtis.db");
@@ -83,6 +85,7 @@ pub fn run() {
             commands::list_links,
             commands::reopen_pr,
             commands::change_link_task,
+            commands::recheck_link_task,
             commands::add_related_pr,
             commands::remove_related_pr,
             commands::restore_related_pr,
@@ -96,6 +99,7 @@ pub fn run() {
             commands::clear_logs,
             commands::update_settings,
             commands::run_poll_now,
+            commands::test_notification,
             commands::list_projects,
             commands::save_project,
             commands::sync_project_labels,

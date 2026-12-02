@@ -11,6 +11,7 @@ export interface AppSettings {
   poll_minutes: number;
   dry_run: boolean;
   retention_days: number;
+  notifications: boolean;
 }
 
 export interface PollReport {
@@ -80,6 +81,8 @@ export interface Link {
   active: boolean;
   created_at: string;
   archived_at: string | null;
+  /** Set when Asana confirmed the task no longer exists. */
+  task_missing_at: string | null;
   task: { gid: string; name: string; permalink_url: string | null };
   project: { id: number; name: string; asana_projects: AsanaRef[] } | null;
   /** Where the task is followed: decides the section for «Sposta in sezione». */
