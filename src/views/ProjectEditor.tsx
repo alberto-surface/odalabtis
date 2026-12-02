@@ -4,7 +4,7 @@ import { inkFor, time } from "../lib/format";
 import { toast } from "../lib/toast";
 import type {
   Action,
-  AsanaProjectDetails,
+  AsanaProjectsDetails,
   AsanaRef,
   Project,
   ProjectLabel,
@@ -51,11 +51,7 @@ export function ProjectEditor({ project: initial, onClose }: Props) {
       .map((r) => `${r.owner}/${r.repo}`)
       .join("\n") ?? "",
   );
-  const [asana, setAsana] = useState<AsanaRef | null>(
-    initial?.asana_project_gid
-      ? { gid: initial.asana_project_gid, name: initial.asana_project_name ?? "" }
-      : null,
-  );
+  const [asana, setAsana] = useState<AsanaRef[]>(initial?.asana_projects ?? []);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -67,8 +63,7 @@ export function ProjectEditor({ project: initial, onClose }: Props) {
         name,
         main_repo: mainRepo,
         sub_repos: subs.split("\n"),
-        asana_project_gid: asana?.gid ?? null,
-        asana_project_name: asana?.name ?? null,
+        asana_projects: asana,
       });
       setProject(p);
       const errors = p.repos.filter((r) => r.labels_error).length;
@@ -145,12 +140,30 @@ export function ProjectEditor({ project: initial, onClose }: Props) {
             placeholder={"uno per riga: owner/repo o link GitHub"}
           />
 
-          <label>Progetto Asana</label>
-          <AsanaProjectPicker value={asana} onChange={setAsana} />
+          <label>Progetti Asana</label>
+          <div className="asana-list">
+            {asana.map((a) => (
+              <span key={a.gid} className="chip-item">
+                <span className="tag asana">Asana</span> {a.name}
+                <button
+                  className="ghost small"
+                  title="Togli"
+                  onClick={() => setAsana(asana.filter((x) => x.gid !== a.gid))}
+                >
+                  ✕
+                </button>
+              </span>
+            ))}
+            <AsanaProjectPicker
+              value={null}
+              onChange={(p) => p && !asana.some((x) => x.gid === p.gid) && setAsana([...asana, p])}
+            />
+          </div>
         </div>
         <p className="muted small">
-          Le PR dei repo elencati usano le regole di questo progetto. Il progetto Asana serve per
-          scegliere sezioni e campi nelle azioni.
+          Le PR dei repo elencati usano le regole di questo progetto. I progetti Asana sono quelli
+          in cui possono stare i task: ogni collegamento sceglie il suo, e da lì vengono sezioni e
+          campi delle azioni.
         </p>
         <div className="row">
           <button className="primary" onClick={save} disabled={busy || !name.trim() || !mainRepo.trim()}>
@@ -176,7 +189,9 @@ function RulesPanel({
   const [saved, setSaved] = useState<string>("");
   const [stateRules, setStateRules] = useState<StateRule[]>([]);
   const [savedStates, setSavedStates] = useState<string>("[]");
-  const [details, setDetails] = useState<AsanaProjectDetails | null>(null);
+  const [details, setDetails] = useState<AsanaProjectsDetails | null>(null);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [detailsTry, setDetailsTry] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [filter, setFilter] = useState("");
 
@@ -207,12 +222,15 @@ function RulesPanel({
 
   useEffect(() => {
     setDetails(null);
-    if (!project.asana_project_gid) return;
+    setDetailsError(null);
+    if (project.asana_projects.length === 0) return;
     api
-      .asanaProjectDetails(project.asana_project_gid)
+      .asanaProjectsDetails(project.asana_projects.map((a) => a.gid))
       .then(setDetails)
-      .catch((e) => toast("error", `Progetto Asana: ${e}`));
-  }, [project.asana_project_gid]);
+      .catch((e) => setDetailsError(String(e)));
+    // The gid list is what matters, not the array identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.asana_projects.map((a) => a.gid).join(","), detailsTry]);
 
   const ruleList = useMemo(
     () => [...rules.values()].filter((r) => r.action.type !== "noop"),
@@ -274,6 +292,13 @@ function RulesPanel({
 
   return (
     <section className="panel">
+      <AsanaDetailsNotice
+        project={project}
+        details={details}
+        error={detailsError}
+        onRetry={() => setDetailsTry((n) => n + 1)}
+      />
+
       <h3>Repo e label</h3>
       <div className="repo-list">
         {project.repos.map((r) => (
@@ -338,6 +363,7 @@ function RulesPanel({
                     defaultComment={STATE_COMMENT}
                     value={rule.action}
                     onChange={(a) => setStateRule(state, { action: a })}
+                    asanaProjects={project.asana_projects}
                     details={details}
                   />
                 </td>
@@ -402,6 +428,7 @@ function RulesPanel({
                       defaultComment={LABEL_COMMENT[on]}
                       value={rules.get(key(l.name, on))?.action ?? NOOP}
                       onChange={(a) => setRule(l.name, on, a)}
+                      asanaProjects={project.asana_projects}
                       details={details}
                     />
                   </td>
@@ -417,4 +444,49 @@ function RulesPanel({
 
 function sortRules(r: Rule[]): Rule[] {
   return [...r].sort((a, b) => key(a.label, a.on).localeCompare(key(b.label, b.on)));
+}
+
+/** Why "Imposta campo" and "Sposta in sezione" are (not) available. */
+function AsanaDetailsNotice({
+  project,
+  details,
+  error,
+  onRetry,
+}: {
+  project: Project;
+  details: AsanaProjectsDetails | null;
+  error: string | null;
+  onRetry: () => void;
+}) {
+  if (project.asana_projects.length === 0) {
+    return (
+      <div className="notice">
+        <strong>«Imposta campo» e «Sposta in sezione» non sono disponibili</strong>: questo progetto
+        non ha progetti Asana. Aggiungili qui sopra in «Progetti Asana» e premi «Salva e scarica le
+        label».
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="notice error-notice">
+        Non riesco a leggere sezioni e campi da Asana: {error}{" "}
+        <button className="ghost small" onClick={onRetry}>
+          Riprova
+        </button>
+      </div>
+    );
+  }
+  if (!details) return <div className="notice muted small">Carico sezioni e campi da Asana…</div>;
+  const sections = project.asana_projects
+    .map((a) => `${a.name}: ${details.projects.find((p) => p.gid === a.gid)?.sections.length ?? 0}`)
+    .join(", ");
+  return (
+    <div className="notice muted small">
+      Sezioni per progetto Asana ({sections}); {details.enum_fields.length} campi a tendina
+      {details.enum_fields.length === 0 && " (gli altri tipi di campo non sono ancora gestiti)"}.
+      «Sposta in sezione» usa la sezione del progetto Asana scelto sul collegamento; dove scegli
+      «non spostare» il task resta dov'è.
+    </div>
+  );
 }

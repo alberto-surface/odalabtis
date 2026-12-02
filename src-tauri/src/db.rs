@@ -218,6 +218,47 @@ pub const MIGRATIONS: &[(i64, &str)] = &[(
 
     INSERT INTO config (key, value) VALUES ('retention_days', '30');
     "#,
+), (
+    6,
+    r#"
+    -- PRs the user removed from a link although its main PR's description
+    -- cites them. sync_related skips these, otherwise the next read of the
+    -- description would bring them straight back.
+    CREATE TABLE link_related_excluded (
+        link_id INTEGER NOT NULL REFERENCES links(id) ON DELETE CASCADE,
+        pr_id INTEGER NOT NULL REFERENCES prs(id),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (link_id, pr_id)
+    );
+    "#,
+), (
+    7,
+    r#"
+    -- An app project spans several Asana projects (one task may live in
+    -- any of them), so the single association on projects becomes a list,
+    -- and each link says which Asana project its task is followed in:
+    -- that is where "Sposta in sezione" picks its section.
+    CREATE TABLE project_asana_projects (
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        asana_project_gid TEXT NOT NULL,
+        asana_project_name TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, asana_project_gid)
+    );
+    INSERT INTO project_asana_projects (project_id, asana_project_gid, asana_project_name, position)
+        SELECT id, asana_project_gid, COALESCE(asana_project_name, ''), 0
+        FROM projects WHERE asana_project_gid IS NOT NULL;
+    ALTER TABLE projects DROP COLUMN asana_project_gid;
+    ALTER TABLE projects DROP COLUMN asana_project_name;
+
+    ALTER TABLE links ADD COLUMN asana_project_gid TEXT;
+    ALTER TABLE links ADD COLUMN asana_project_name TEXT;
+
+    -- A single-section rule can't say which project it is for: such rules
+    -- (none existed when this shipped) fall back to noop.
+    DELETE FROM label_rules WHERE action LIKE '%"type":"move_section"%';
+    UPDATE state_rules SET action = '{"type":"noop"}' WHERE action LIKE '%"type":"move_section"%';
+    "#,
 )];
 
 pub fn open(path: &Path) -> AppResult<Connection> {

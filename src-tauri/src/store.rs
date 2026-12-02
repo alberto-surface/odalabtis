@@ -2,7 +2,7 @@
 //! `poller.rs` only call into here; each function has a test on an
 //! in-memory database.
 
-use crate::asana::types::AsanaTask;
+use crate::asana::types::{AsanaRef, AsanaTask};
 use crate::error::{AppError, AppResult};
 use crate::projects;
 use crate::refs::PrRef;
@@ -61,6 +61,17 @@ pub struct TaskRef {
 pub struct ProjectRef {
     pub id: i64,
     pub name: String,
+    /// What the link's Asana project can be chosen from.
+    pub asana_projects: Vec<AsanaRef>,
+}
+
+/// A related PR as the link card shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RelatedPr {
+    #[serde(flatten)]
+    pub pr: PrRow,
+    /// "body" (cited in the main PR's description) | "manual"
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,11 +81,16 @@ pub struct LinkView {
     pub created_at: String,
     pub archived_at: Option<String>,
     pub task: TaskRef,
+    /// The Asana project the task is followed in, chosen by the user among
+    /// the project's: where "Sposta in sezione" takes its section.
+    pub asana_project: Option<AsanaRef>,
     /// Project of the main PR's repo: where the rules come from. None means
     /// changes are recorded but no action will ever be planned.
     pub project: Option<ProjectRef>,
     pub pr: PrRow,
-    pub related: Vec<PrRow>,
+    pub related: Vec<RelatedPr>,
+    /// Cited in the description but removed by the user: not followed.
+    pub excluded: Vec<PrRow>,
 }
 
 /// An active link following a PR, as the poller needs it.
@@ -83,6 +99,7 @@ pub struct Follower {
     pub link_id: i64,
     pub role: String,
     pub task_gid: String,
+    pub asana_project_gid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,16 +258,22 @@ pub fn is_main_pr(conn: &Connection, pr_id: i64) -> AppResult<bool> {
 /// Tracked links that care about this PR, and in which role.
 pub fn links_for_pr(conn: &Connection, pr_id: i64) -> AppResult<Vec<Follower>> {
     let mut stmt = conn.prepare(
-        "SELECT id, 'main', asana_task_gid FROM links
+        "SELECT id, 'main', asana_task_gid, asana_project_gid FROM links
          WHERE pr_id = ?1 AND active = 1 AND archived_at IS NULL
          UNION ALL
-         SELECT l.id, 'related', l.asana_task_gid FROM link_related lr JOIN links l ON l.id = lr.link_id
+         SELECT l.id, 'related', l.asana_task_gid, l.asana_project_gid
+         FROM link_related lr JOIN links l ON l.id = lr.link_id
          WHERE lr.pr_id = ?1 AND l.active = 1 AND l.archived_at IS NULL
          ORDER BY 1",
     )?;
     let rows = stmt
         .query_map([pr_id], |r| {
-            Ok(Follower { link_id: r.get(0)?, role: r.get(1)?, task_gid: r.get(2)? })
+            Ok(Follower {
+                link_id: r.get(0)?,
+                role: r.get(1)?,
+                task_gid: r.get(2)?,
+                asana_project_gid: r.get(3)?,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
@@ -294,6 +317,12 @@ pub fn sync_related(
 
     let mut changes = Vec::new();
     for (link_id, active) in links {
+        let excluded: HashSet<i64> = {
+            let mut stmt = conn.prepare("SELECT pr_id FROM link_related_excluded WHERE link_id = ?1")?;
+            let rows = stmt.query_map([link_id], |r| r.get(0))?.collect::<Result<HashSet<_>, _>>()?;
+            rows
+        };
+        let wanted: HashSet<i64> = wanted.difference(&excluded).copied().collect();
         let current: HashSet<i64> = {
             let mut stmt = conn
                 .prepare("SELECT pr_id FROM link_related WHERE link_id = ?1 AND source = 'body'")?;
@@ -337,6 +366,26 @@ fn related_of(conn: &Connection, link_id: i64) -> AppResult<Vec<PrRow>> {
     Ok(rows)
 }
 
+fn related_with_source(conn: &Connection, link_id: i64) -> AppResult<Vec<RelatedPr>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PR_COLS}, lr.source FROM prs p JOIN link_related lr ON lr.pr_id = p.id
+         WHERE lr.link_id = ?1 ORDER BY p.owner, p.repo, p.number"
+    ))?;
+    let rows = stmt
+        .query_map([link_id], |r| Ok(RelatedPr { pr: pr_from_row(r)?, source: r.get(12)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn excluded_of(conn: &Connection, link_id: i64) -> AppResult<Vec<PrRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PR_COLS} FROM prs p JOIN link_related_excluded x ON x.pr_id = p.id
+         WHERE x.link_id = ?1 ORDER BY p.owner, p.repo, p.number"
+    ))?;
+    let rows = stmt.query_map([link_id], pr_from_row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Related PRs of a link that have never been fetched.
 pub fn unfetched_related(conn: &Connection, link_id: i64) -> AppResult<Vec<PrRow>> {
     Ok(related_of(conn, link_id)?.into_iter().filter(|p| p.labels.is_none()).collect())
@@ -349,10 +398,12 @@ struct LinkRow {
     archived_at: Option<String>,
     task: TaskRef,
     pr_id: i64,
+    asana_project: Option<AsanaRef>,
 }
 
 const LINK_COLS: &str = "id, active, created_at, archived_at, \
-                         asana_task_gid, asana_task_name, asana_permalink, pr_id";
+                         asana_task_gid, asana_task_name, asana_permalink, pr_id, \
+                         asana_project_gid, asana_project_name";
 
 fn link_row(r: &Row) -> rusqlite::Result<LinkRow> {
     Ok(LinkRow {
@@ -362,22 +413,30 @@ fn link_row(r: &Row) -> rusqlite::Result<LinkRow> {
         archived_at: r.get(3)?,
         task: TaskRef { gid: r.get(4)?, name: r.get(5)?, permalink_url: r.get(6)? },
         pr_id: r.get(7)?,
+        asana_project: match (r.get::<_, Option<String>>(8)?, r.get::<_, Option<String>>(9)?) {
+            (Some(gid), name) => Some(AsanaRef { gid, name: name.unwrap_or_default() }),
+            _ => None,
+        },
     })
 }
 
 fn link_view(conn: &Connection, r: LinkRow) -> AppResult<LinkView> {
     let pr = get_pr(conn, r.pr_id)?;
-    let project = projects::project_for_repo(conn, &pr.owner, &pr.repo)?
-        .map(|(id, name)| ProjectRef { id, name });
+    let project = match projects::project_for_repo(conn, &pr.owner, &pr.repo)? {
+        Some((id, name)) => Some(ProjectRef { id, name, asana_projects: projects::asana_projects_of(conn, id)? }),
+        None => None,
+    };
     Ok(LinkView {
         id: r.id,
         active: r.active,
         created_at: r.created_at,
         archived_at: r.archived_at,
         task: r.task,
+        asana_project: r.asana_project,
         project,
         pr,
-        related: related_of(conn, r.id)?,
+        related: related_with_source(conn, r.id)?,
+        excluded: excluded_of(conn, r.id)?,
     })
 }
 
@@ -402,6 +461,129 @@ pub fn list_links(conn: &Connection, archived: bool) -> AppResult<Vec<LinkView>>
         rows
     };
     rows.into_iter().map(|r| link_view(conn, r)).collect()
+}
+
+// ------------------------------------------------------------ link edits
+
+pub fn set_link_asana_project(conn: &Connection, link_id: i64, project: Option<&AsanaRef>) -> AppResult<()> {
+    let n = conn.execute(
+        "UPDATE links SET asana_project_gid = ?2, asana_project_name = ?3 WHERE id = ?1",
+        params![link_id, project.map(|p| &p.gid), project.map(|p| &p.name)],
+    )?;
+    if n == 0 {
+        return Err(AppError::msg("collegamento non trovato"));
+    }
+    Ok(())
+}
+
+/// Points the link at another Asana task. Actions still waiting to be sent
+/// follow it; those already executed or shown in modalità prova stay with
+/// the task they were for. Returns how many pending actions moved.
+pub fn change_link_task(conn: &Connection, link_id: i64, task: &AsanaTask) -> AppResult<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let res = tx.execute(
+        "UPDATE links SET asana_task_gid = ?2, asana_task_name = ?3, asana_permalink = ?4 WHERE id = ?1",
+        params![link_id, task.gid, task.name, task.permalink_url],
+    );
+    match res {
+        Ok(0) => return Err(AppError::msg("collegamento non trovato")),
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::ConstraintViolation => {
+            return Err(AppError::msg("questo task è già collegato a questa PR"));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let moved = tx.execute(
+        "UPDATE actions SET task_gid = ?2
+         WHERE status = 'pending' AND event_id IN (SELECT id FROM events WHERE link_id = ?1)",
+        params![link_id, task.gid],
+    )?;
+    tx.commit()?;
+    Ok(moved)
+}
+
+fn main_pr_of(conn: &Connection, link_id: i64) -> AppResult<i64> {
+    conn.query_row("SELECT pr_id FROM links WHERE id = ?1", [link_id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| AppError::msg("collegamento non trovato"))
+}
+
+/// Adds a related PR by hand. It stays until removed by hand, whatever
+/// the description says. Lifts a previous exclusion of the same PR.
+pub fn add_manual_related(conn: &Connection, link_id: i64, pr_id: i64, now: &str) -> AppResult<()> {
+    if main_pr_of(conn, link_id)? == pr_id {
+        return Err(AppError::msg("è già la PR principale del collegamento"));
+    }
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM link_related WHERE link_id = ?1 AND pr_id = ?2",
+            params![link_id, pr_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if exists {
+        return Err(AppError::msg("questa PR è già tra le collegate"));
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM link_related_excluded WHERE link_id = ?1 AND pr_id = ?2",
+        params![link_id, pr_id],
+    )?;
+    tx.execute(
+        "INSERT INTO link_related (link_id, pr_id, source, created_at) VALUES (?1, ?2, 'manual', ?3)",
+        params![link_id, pr_id, now],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Stops following a related PR. One that came from the description is
+/// remembered as excluded, so the next sync doesn't add it back.
+pub fn remove_related(conn: &Connection, link_id: i64, pr_id: i64, now: &str) -> AppResult<()> {
+    let source: Option<String> = conn
+        .query_row(
+            "SELECT source FROM link_related WHERE link_id = ?1 AND pr_id = ?2",
+            params![link_id, pr_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(source) = source else {
+        return Err(AppError::msg("questa PR non è tra le collegate"));
+    };
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM link_related WHERE link_id = ?1 AND pr_id = ?2",
+        params![link_id, pr_id],
+    )?;
+    if source == "body" {
+        tx.execute(
+            "INSERT OR IGNORE INTO link_related_excluded (link_id, pr_id, created_at) VALUES (?1, ?2, ?3)",
+            params![link_id, pr_id, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Undoes an exclusion: the PR is followed again as cited in the
+/// description, and the next sync removes it if the description no longer
+/// cites it.
+pub fn restore_excluded(conn: &Connection, link_id: i64, pr_id: i64, now: &str) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    let n = tx.execute(
+        "DELETE FROM link_related_excluded WHERE link_id = ?1 AND pr_id = ?2",
+        params![link_id, pr_id],
+    )?;
+    if n == 0 {
+        return Err(AppError::msg("questa PR non è tra le escluse"));
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO link_related (link_id, pr_id, source, created_at) VALUES (?1, ?2, 'body', ?3)",
+        params![link_id, pr_id, now],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Archived links that have this PR, as main or related.
@@ -583,6 +765,24 @@ pub fn insert_action(
     Ok(())
 }
 
+/// Records an action that a rule asked for but that can't run (the reason
+/// is in `error`): shown in Attività as failed, never retried.
+pub fn insert_failed_action(
+    conn: &Connection,
+    event_id: i64,
+    task_gid: &str,
+    action: &Action,
+    error: &str,
+    now: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO actions (event_id, task_gid, action, summary, status, error, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6)",
+        params![event_id, task_gid, serde_json::to_string(action)?, action.summary(), error, now],
+    )?;
+    Ok(())
+}
+
 /// Oldest first, so that comments land on the task in the order the
 /// changes happened.
 pub fn pending_actions(conn: &Connection) -> AppResult<Vec<PendingAction>> {
@@ -704,7 +904,12 @@ mod tests {
         assert_eq!(ids, vec![main, rel2]);
         assert_eq!(
             links_for_pr(&conn, rel2).unwrap(),
-            vec![Follower { link_id: link, role: "related".into(), task_gid: "10".into() }]
+            vec![Follower {
+                link_id: link,
+                role: "related".into(),
+                task_gid: "10".into(),
+                asana_project_gid: None
+            }]
         );
         assert_eq!(unfetched_related(&conn, link).unwrap().len(), 1);
 
@@ -838,7 +1043,7 @@ mod tests {
         let pid = save_project(
             &conn,
             None,
-            &ProjectData { name: "App", main: &repo, subs: &[], asana_project: None },
+            &ProjectData { name: "App", main: &repo, subs: &[], asana_projects: &[] },
             NOW,
         )
         .unwrap();
@@ -872,5 +1077,65 @@ mod tests {
         archive_link(&conn, l2, NOW).unwrap();
         assert_eq!(archived_links_with_pr(&conn, b).unwrap(), vec![l1, l2]);
         assert_eq!(archived_links_with_pr(&conn, a).unwrap(), vec![l1]);
+    }
+
+    #[test]
+    fn edit_task_and_related() {
+        let conn = db::memory();
+        let main = upsert_pr_ref(&conn, &PrRef::new("acme", "api", 1)).unwrap();
+        let body = upsert_pr_ref(&conn, &PrRef::new("acme", "web", 2)).unwrap();
+        let hand = upsert_pr_ref(&conn, &PrRef::new("acme", "lib", 3)).unwrap();
+        let link = create_link(&conn, main, &task("10"), NOW).unwrap();
+        sync_related(&conn, main, &[body], NOW).unwrap();
+
+        // 1. task: pending actions follow, done ones stay.
+        let ev = |v: &str| {
+            insert_event(
+                &conn,
+                &NewEvent { link_id: link, pr_id: main, role: "main", kind: "label_added", value: v, previous: None },
+                NOW,
+            )
+            .unwrap()
+        };
+        let (e1, e2) = (ev("a"), ev("b"));
+        insert_action(&conn, e1, "10", &Action::Complete, false, NOW).unwrap();
+        mark_action_done(&conn, 1, NOW).unwrap();
+        insert_action(&conn, e2, "10", &Action::Reopen, false, NOW).unwrap();
+        assert_eq!(change_link_task(&conn, link, &task("20")).unwrap(), 1);
+        assert_eq!(get_link(&conn, link).unwrap().task.name, "Task 20");
+        assert_eq!(pending_actions(&conn).unwrap()[0].task_gid, "20");
+        let other = create_link(&conn, body, &task("30"), NOW).unwrap();
+        assert!(change_link_task(&conn, other, &task("30")).is_ok(), "same task is fine");
+        let dup = create_link(&conn, main, &task("40"), NOW).unwrap();
+        assert!(change_link_task(&conn, dup, &task("20")).is_err(), "task already on this PR");
+        delete_link(&conn, dup).unwrap();
+
+        // 2. manual related: survives syncs.
+        assert!(add_manual_related(&conn, link, main, NOW).is_err(), "main PR");
+        assert!(add_manual_related(&conn, link, body, NOW).is_err(), "already there");
+        add_manual_related(&conn, link, hand, NOW).unwrap();
+        sync_related(&conn, main, &[body], NOW).unwrap();
+        let sources: Vec<(i64, String)> =
+            get_link(&conn, link).unwrap().related.into_iter().map(|r| (r.pr.id, r.source)).collect();
+        assert_eq!(sources, vec![(hand, "manual".into()), (body, "body".into())]);
+
+        // 3. removing a description PR excludes it; syncs don't bring it back.
+        remove_related(&conn, link, body, NOW).unwrap();
+        assert!(sync_related(&conn, main, &[body], NOW).unwrap().is_empty());
+        let view = get_link(&conn, link).unwrap();
+        assert_eq!(view.related.len(), 1);
+        assert_eq!(view.excluded[0].id, body);
+
+        // Restored: followed again, as a description PR.
+        restore_excluded(&conn, link, body, NOW).unwrap();
+        let view = get_link(&conn, link).unwrap();
+        assert_eq!(view.related.len(), 2);
+        assert!(view.excluded.is_empty());
+        assert!(restore_excluded(&conn, link, body, NOW).is_err());
+
+        // A manual one just goes, no exclusion.
+        remove_related(&conn, link, hand, NOW).unwrap();
+        assert!(get_link(&conn, link).unwrap().excluded.is_empty());
+        assert!(remove_related(&conn, link, hand, NOW).is_err());
     }
 }

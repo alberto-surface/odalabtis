@@ -745,3 +745,85 @@ h3.grow {
 tr.lvl-error td {
   background: color-mix(in srgb, var(--danger) 6%, transparent);
 }
+
+/* ----------------------------------------------------------- link edit */
+
+.edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.6rem 0.7rem;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.edit-box.related {
+  padding-left: 0.7rem;
+}
+
+.related-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+}
+
+.related-item > .pr-line {
+  flex: 1;
+}
+
+.related-item.excluded {
+  opacity: 0.6;
+}
+
+button.ghost.on {
+  background: var(--chip);
+  font-weight: 600;
+}
+
+.notice {
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  margin-bottom: 0.8rem;
+  font-size: 0.88rem;
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+.notice.muted {
+  background: var(--chip);
+}
+
+.notice.error-notice {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+/* ------------------------------------------------- asana projects lists */
+
+.asana-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.chip-item {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.section-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.section-target {
+  display: grid;
+  grid-template-columns: minmax(6rem, max-content) 1fr;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.new-link-project {
+  margin-top: 0.6rem;
+}

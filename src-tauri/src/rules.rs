@@ -3,6 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Where "Sposta in sezione" sends a task followed in a given Asana
+/// project. Sections belong to one project, so a rule carries one target
+/// per project; a project without a target means "don't move".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SectionTarget {
+    pub project_gid: String,
+    pub project_name: String,
+    pub section_gid: String,
+    pub section_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
@@ -17,9 +28,10 @@ pub enum Action {
         option_gid: String,
         option_name: String,
     },
+    /// In a rule: one target per Asana project. Once resolved for a link:
+    /// exactly the one target of the link's Asana project.
     MoveSection {
-        section_gid: String,
-        section_name: String,
+        sections: Vec<SectionTarget>,
     },
     Complete,
     Reopen,
@@ -46,8 +58,10 @@ impl Action {
             {
                 Err("scegli il campo e il valore".into())
             }
-            Action::MoveSection { section_gid, .. } if section_gid.is_empty() => {
-                Err("scegli la sezione".into())
+            Action::MoveSection { sections }
+                if sections.is_empty() || sections.iter().any(|s| s.section_gid.is_empty()) =>
+            {
+                Err("scegli la sezione in almeno un progetto Asana".into())
             }
             _ => Ok(()),
         }
@@ -65,7 +79,10 @@ impl Action {
             Action::SetField { field_name, option_name, .. } => {
                 format!("{field_name} = {option_name}")
             }
-            Action::MoveSection { section_name, .. } => format!("sposta in «{section_name}»"),
+            Action::MoveSection { sections } => match sections.as_slice() {
+                [one] => format!("sposta in «{}» ({})", one.section_name, one.project_name),
+                many => format!("sposta in sezione ({} progetti Asana)", many.len()),
+            },
             Action::Complete => "completa il task".into(),
             Action::Reopen => "riapri il task".into(),
         }
@@ -112,11 +129,24 @@ pub fn render(template: &str, ctx: &Context) -> String {
     .fold(template.to_string(), |acc, (k, v)| acc.replace(k, v))
 }
 
-/// The action as it will run for this change.
-pub fn resolve(action: &Action, ctx: &Context) -> Action {
+/// The action as it will run for this change on a link followed in
+/// `asana_project` (gid). Ok(None): nothing to do (no section chosen for
+/// that project). Err: the action can't run, and the reason is what
+/// Attività should show.
+pub fn resolve(action: &Action, ctx: &Context, asana_project: Option<&str>) -> Result<Option<Action>, String> {
     match action {
-        Action::Comment { text } => Action::Comment { text: render(text, ctx) },
-        other => other.clone(),
+        Action::Noop => Ok(None),
+        Action::Comment { text } => Ok(Some(Action::Comment { text: render(text, ctx) })),
+        Action::MoveSection { sections } => {
+            let Some(project) = asana_project else {
+                return Err("il collegamento non ha un progetto Asana: sceglilo da «Modifica»".into());
+            };
+            Ok(sections
+                .iter()
+                .find(|s| s.project_gid == project)
+                .map(|s| Action::MoveSection { sections: vec![s.clone()] }))
+        }
+        other => Ok(Some(other.clone())),
     }
 }
 
@@ -149,27 +179,51 @@ mod tests {
         );
     }
 
+    fn target(project: &str, section: &str) -> SectionTarget {
+        SectionTarget {
+            project_gid: project.into(),
+            project_name: format!("P{project}"),
+            section_gid: section.into(),
+            section_name: format!("S{section}"),
+        }
+    }
+
     #[test]
-    fn resolve_only_touches_comments() {
-        let c = resolve(&Action::Comment { text: "{label}!".into() }, &ctx());
-        assert_eq!(c, Action::Comment { text: "qa!".into() });
-        assert_eq!(resolve(&Action::Complete, &ctx()), Action::Complete);
+    fn resolve_renders_comments_and_picks_the_section() {
+        let c = resolve(&Action::Comment { text: "{label}!".into() }, &ctx(), None).unwrap();
+        assert_eq!(c, Some(Action::Comment { text: "qa!".into() }));
+        assert_eq!(resolve(&Action::Complete, &ctx(), None).unwrap(), Some(Action::Complete));
+        assert_eq!(resolve(&Action::Noop, &ctx(), Some("1")).unwrap(), None);
+
+        let mv = Action::MoveSection { sections: vec![target("1", "10"), target("2", "20")] };
+        assert_eq!(
+            resolve(&mv, &ctx(), Some("2")).unwrap(),
+            Some(Action::MoveSection { sections: vec![target("2", "20")] })
+        );
+        assert_eq!(resolve(&mv, &ctx(), Some("3")).unwrap(), None, "no target: don't move");
+        assert!(resolve(&mv, &ctx(), None).is_err(), "link without Asana project");
+        assert_eq!(
+            resolve(&mv, &ctx(), Some("1")).unwrap().unwrap().summary(),
+            "sposta in «S10» (P1)"
+        );
     }
 
     #[test]
     fn json_shape_is_tagged() {
-        let a = Action::MoveSection { section_gid: "1".into(), section_name: "QA".into() };
+        let a = Action::MoveSection { sections: vec![target("1", "10")] };
         let j = serde_json::to_string(&a).unwrap();
-        assert_eq!(j, r#"{"type":"move_section","section_gid":"1","section_name":"QA"}"#);
+        assert_eq!(
+            j,
+            r#"{"type":"move_section","sections":[{"project_gid":"1","project_name":"P1","section_gid":"10","section_name":"S10"}]}"#
+        );
         assert_eq!(serde_json::from_str::<Action>(r#"{"type":"noop"}"#).unwrap(), Action::Noop);
     }
 
     #[test]
     fn validation_and_summary() {
         assert!(Action::Comment { text: "  ".into() }.validate().is_err());
-        assert!(Action::MoveSection { section_gid: "".into(), section_name: "".into() }
-            .validate()
-            .is_err());
+        assert!(Action::MoveSection { sections: vec![] }.validate().is_err());
+        assert!(Action::MoveSection { sections: vec![target("1", "")] }.validate().is_err());
         assert!(Action::Noop.validate().is_ok());
         assert_eq!(Action::Comment { text: "riga uno\nriga due".into() }.summary(), "commento: riga uno…");
     }

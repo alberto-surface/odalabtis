@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   AppStatus,
-  AsanaProjectDetails,
+  AsanaProjectsDetails,
   AsanaRef,
   AsanaTask,
   AsanaWorkspace,
@@ -31,8 +31,15 @@ export const api = {
     invoke<void>("set_asana_workspace", { gid, name }),
   searchAsanaTasks: (query: string) => invoke<AsanaTask[]>("search_asana_tasks", { query }),
 
-  createLink: (pr: string, taskGid: string) => invoke<Link>("create_link", { pr, taskGid }),
+  createLink: (pr: string, taskGid: string, asanaProjectGid: string | null) =>
+    invoke<Link>("create_link", { pr, taskGid, asanaProjectGid }),
   listLinks: (archived = false) => invoke<Link[]>("list_links", { archived }),
+  changeLinkTask: (id: number, taskGid: string) =>
+    invoke<Link>("change_link_task", { id, taskGid }),
+  addRelatedPr: (id: number, pr: string) => invoke<Link>("add_related_pr", { id, pr }),
+  removeRelatedPr: (id: number, prId: number) => invoke<Link>("remove_related_pr", { id, prId }),
+  restoreRelatedPr: (id: number, prId: number) =>
+    invoke<Link>("restore_related_pr", { id, prId }),
   reopenPr: (prId: number) => invoke<number>("reopen_pr", { prId }),
   countArchivedLinks: () => invoke<number>("count_archived_links"),
   archiveLink: (id: number) => invoke<void>("archive_link", { id }),
@@ -64,6 +71,9 @@ export const api = {
     invoke<StateRule[]>("save_state_rules", { projectId, rules }),
 
   searchAsanaProjects: (query: string) => invoke<AsanaRef[]>("search_asana_projects", { query }),
-  asanaProjectDetails: (gid: string) =>
-    invoke<AsanaProjectDetails>("asana_project_details", { gid }),
+  asanaProjectsDetails: (gids: string[]) =>
+    invoke<AsanaProjectsDetails>("asana_projects_details", { gids }),
+  projectForPr: (pr: string) => invoke<Project | null>("project_for_pr", { pr }),
+  setLinkAsanaProject: (id: number, asanaProjectGid: string) =>
+    invoke<Link>("set_link_asana_project", { id, asanaProjectGid }),
 };

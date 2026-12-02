@@ -184,9 +184,10 @@ function ProjectList({ onEdit, ready }: { onEdit: (p: Project | "new") => void; 
                 {p.repos.map((r) => `${r.owner}/${r.repo}`).join(" · ")}
               </span>
               <span className="small">
-                {p.asana_project_name ? (
+                {p.asana_projects.length > 0 ? (
                   <>
-                    <span className="tag asana">Asana</span> {p.asana_project_name}
+                    <span className="tag asana">Asana</span>{" "}
+                    {p.asana_projects.map((a) => a.name).join(" · ")}
                   </>
                 ) : (
                   <span className="muted">nessun progetto Asana</span>

@@ -1,4 +1,4 @@
-import type { Action, AsanaProjectDetails } from "../lib/types";
+import type { Action, AsanaProjectsDetails, AsanaRef, SectionTarget } from "../lib/types";
 
 const TYPES: [Action["type"], string][] = [
   ["noop", "Nessuna azione"],
@@ -19,22 +19,28 @@ function defaultFor(type: Action["type"], comment: string): Action {
     case "set_field":
       return { type, field_gid: "", field_name: "", option_gid: "", option_name: "" };
     case "move_section":
-      return { type, section_gid: "", section_name: "" };
+      return { type, sections: [] };
     default:
       return { type } as Action;
   }
 }
+
+const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 interface Props {
   value: Action;
   /** Text proposed when the user switches to "Commento". */
   defaultComment: string;
   onChange: (a: Action) => void;
-  /** Sections and enum fields of the project's Asana project; null = none attached. */
-  details: AsanaProjectDetails | null;
+  /** The project's Asana projects, in order. */
+  asanaProjects: AsanaRef[];
+  /** Their sections and enum fields; null while loading or when there are none. */
+  details: AsanaProjectsDetails | null;
 }
 
-export function ActionEditor({ value, defaultComment, onChange, details }: Props) {
+export function ActionEditor({ value, defaultComment, onChange, asanaProjects, details }: Props) {
+  const needsAsana = (t: Action["type"]) => t === "set_field" || t === "move_section";
+
   return (
     <div className={`action-editor ${value.type === "noop" ? "is-noop" : ""}`}>
       <select
@@ -42,12 +48,9 @@ export function ActionEditor({ value, defaultComment, onChange, details }: Props
         onChange={(e) => onChange(defaultFor(e.target.value as Action["type"], defaultComment))}
       >
         {TYPES.map(([t, label]) => (
-          <option
-            key={t}
-            value={t}
-            disabled={(t === "set_field" || t === "move_section") && !details}
-          >
+          <option key={t} value={t} disabled={needsAsana(t) && !details}>
             {label}
+            {needsAsana(t) && !details ? " (serve un progetto Asana)" : ""}
           </option>
         ))}
       </select>
@@ -62,20 +65,12 @@ export function ActionEditor({ value, defaultComment, onChange, details }: Props
       )}
 
       {value.type === "move_section" && details && (
-        <select
-          value={value.section_gid}
-          onChange={(e) => {
-            const s = details.sections.find((x) => x.gid === e.target.value);
-            onChange({ ...value, section_gid: s?.gid ?? "", section_name: s?.name ?? "" });
-          }}
-        >
-          <option value="">— sezione —</option>
-          {details.sections.map((s) => (
-            <option key={s.gid} value={s.gid}>
-              {s.name}
-            </option>
-          ))}
-        </select>
+        <SectionTargets
+          targets={value.sections}
+          asanaProjects={asanaProjects}
+          details={details}
+          onChange={(sections) => onChange({ type: "move_section", sections })}
+        />
       )}
 
       {value.type === "set_field" && details && (
@@ -122,9 +117,77 @@ export function ActionEditor({ value, defaultComment, onChange, details }: Props
         </>
       )}
 
-      {(value.type === "set_field" || value.type === "move_section") && !details && (
-        <span className="warn small">associa un progetto Asana per scegliere</span>
+      {needsAsana(value.type) && !details && (
+        <span className="warn small">associa almeno un progetto Asana per scegliere</span>
       )}
+    </div>
+  );
+}
+
+/**
+ * One section per Asana project. Picking a section in one project fills
+ * the projects still without one with the section of the same name, when
+ * they have it; every choice stays editable.
+ */
+function SectionTargets({
+  targets,
+  asanaProjects,
+  details,
+  onChange,
+}: {
+  targets: SectionTarget[];
+  asanaProjects: AsanaRef[];
+  details: AsanaProjectsDetails;
+  onChange: (t: SectionTarget[]) => void;
+}) {
+  const sectionsOf = (gid: string) => details.projects.find((p) => p.gid === gid)?.sections ?? [];
+
+  const choose = (project: AsanaRef, sectionGid: string) => {
+    const byProject = new Map(targets.map((t) => [t.project_gid, t]));
+    byProject.delete(project.gid);
+    const section = sectionsOf(project.gid).find((s) => s.gid === sectionGid);
+    if (section) {
+      byProject.set(project.gid, {
+        project_gid: project.gid,
+        project_name: project.name,
+        section_gid: section.gid,
+        section_name: section.name,
+      });
+      for (const other of asanaProjects) {
+        if (byProject.has(other.gid)) continue;
+        const match = sectionsOf(other.gid).find((s) => sameName(s.name, section.name));
+        if (match) {
+          byProject.set(other.gid, {
+            project_gid: other.gid,
+            project_name: other.name,
+            section_gid: match.gid,
+            section_name: match.name,
+          });
+        }
+      }
+    }
+    // Keep the project order of the editor.
+    onChange(asanaProjects.map((p) => byProject.get(p.gid)).filter((t): t is SectionTarget => !!t));
+  };
+
+  return (
+    <div className="section-targets">
+      {asanaProjects.map((p) => {
+        const current = targets.find((t) => t.project_gid === p.gid);
+        return (
+          <label key={p.gid} className="section-target">
+            <span className="muted small">{p.name}</span>
+            <select value={current?.section_gid ?? ""} onChange={(e) => choose(p, e.target.value)}>
+              <option value="">— non spostare —</option>
+              {sectionsOf(p.gid).map((s) => (
+                <option key={s.gid} value={s.gid}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        );
+      })}
     </div>
   );
 }

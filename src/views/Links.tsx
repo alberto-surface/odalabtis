@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { open, time } from "../lib/format";
 import { toast } from "../lib/toast";
-import type { AsanaTask, Link, Pr } from "../lib/types";
+import type { AsanaTask, Link, Pr, Project } from "../lib/types";
 import { PrLine } from "../components/PrLine";
 import { TaskPicker } from "../components/TaskPicker";
 
@@ -63,12 +63,39 @@ function NewLink({ ready, onCreated }: { ready: boolean; onCreated: () => void }
   const [task, setTask] = useState<AsanaTask | null>(null);
   const [pr, setPr] = useState("");
   const [busy, setBusy] = useState(false);
+  // The app project the PR falls in (from its repo), and the Asana project
+  // the task is followed in, chosen among that project's.
+  const [project, setProject] = useState<Project | null | undefined>(undefined);
+  const [asanaGid, setAsanaGid] = useState("");
+
+  useEffect(() => {
+    const q = pr.trim();
+    if (!q) {
+      setProject(undefined);
+      return;
+    }
+    const t = setTimeout(() => {
+      api
+        .projectForPr(q)
+        .then((p) => {
+          setProject(p);
+          const options = p?.asana_projects ?? [];
+          setAsanaGid((cur) =>
+            options.some((a) => a.gid === cur) ? cur : options.length === 1 ? options[0].gid : "",
+          );
+        })
+        .catch(() => setProject(undefined));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [pr]);
+
+  const needsAsana = (project?.asana_projects.length ?? 0) > 0;
 
   const submit = async () => {
-    if (!task || !pr.trim()) return;
+    if (!task || !pr.trim() || (needsAsana && !asanaGid)) return;
     setBusy(true);
     try {
-      const link = await api.createLink(pr.trim(), task.gid);
+      const link = await api.createLink(pr.trim(), task.gid, needsAsana ? asanaGid : null);
       const all = [link.pr, ...link.related];
       const n = link.related.length;
       toast(
@@ -80,6 +107,7 @@ function NewLink({ ready, onCreated }: { ready: boolean; onCreated: () => void }
       );
       setTask(null);
       setPr("");
+      setAsanaGid("");
       onCreated();
     } catch (e) {
       toast("error", String(e), 6000);
@@ -100,10 +128,42 @@ function NewLink({ ready, onCreated }: { ready: boolean; onCreated: () => void }
           placeholder="URL della PR o owner/repo#123"
           disabled={!ready || busy}
         />
-        <button className="primary" onClick={submit} disabled={!ready || busy || !task || !pr.trim()}>
+        <button
+          className="primary"
+          onClick={submit}
+          disabled={!ready || busy || !task || !pr.trim() || (needsAsana && !asanaGid)}
+        >
           {busy ? "Collego…" : "Collega"}
         </button>
       </div>
+      {project !== undefined && (
+        <div className="row tight new-link-project">
+          {project === null ? (
+            <span className="warn small">
+              Il repo di questa PR non è in nessun progetto: il collegamento registrerà i cambiamenti
+              ma non farà azioni.
+            </span>
+          ) : needsAsana ? (
+            <>
+              <span className="small">
+                Progetto <span className="tag project">{project.name}</span> · il task sta in
+              </span>
+              <select value={asanaGid} onChange={(e) => setAsanaGid(e.target.value)} disabled={busy}>
+                {project.asana_projects.length > 1 && <option value="">— scegli il progetto Asana —</option>}
+                {project.asana_projects.map((a) => (
+                  <option key={a.gid} value={a.gid}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : (
+            <span className="small muted">
+              Progetto <span className="tag project">{project.name}</span> (senza progetti Asana)
+            </span>
+          )}
+        </div>
+      )}
     </section>
   );
 }
@@ -125,6 +185,7 @@ function Progress({ prs }: { prs: Pr[] }) {
 
 function LinkCard({ link, onChanged }: { link: Link; onChanged: () => void }) {
   const [confirming, setConfirming] = useState(false);
+  const [editing, setEditing] = useState(false);
   const archived = link.archived_at !== null;
 
   useEffect(() => {
@@ -154,6 +215,15 @@ function LinkCard({ link, onChanged }: { link: Link; onChanged: () => void }) {
         <button className="linkish task-name" onClick={() => open(link.task.permalink_url)}>
           {link.task.name}
         </button>
+        {link.asana_project ? (
+          <span className="muted small">in «{link.asana_project.name}»</span>
+        ) : (
+          (link.project?.asana_projects.length ?? 0) > 0 && (
+            <span className="warn small" title="Serve per «Sposta in sezione»: sceglilo da «Modifica»">
+              progetto Asana non scelto
+            </span>
+          )
+        )}
         <span className="spacer" />
         <Progress prs={[link.pr, ...link.related]} />
         {link.project ? (
@@ -169,6 +239,9 @@ function LinkCard({ link, onChanged }: { link: Link; onChanged: () => void }) {
           </button>
         ) : (
           <>
+            <button className={`ghost small ${editing ? "on" : ""}`} onClick={() => setEditing(!editing)}>
+              {editing ? "Fine" : "Modifica"}
+            </button>
             {!link.active && <span className="muted small">in pausa</span>}
             <button className="ghost small" onClick={() => act(() => api.setLinkActive(link.id, !link.active))}>
               {link.active ? "Metti in pausa" : "Riattiva"}
@@ -182,19 +255,169 @@ function LinkCard({ link, onChanged }: { link: Link; onChanged: () => void }) {
           {confirming ? "Conferma" : "Elimina"}
         </button>
       </header>
+      {editing && <TaskEditor link={link} onChanged={onChanged} />}
       <PrLine pr={link.pr} onChanged={onChanged} />
-      {link.related.length > 0 && (
-        <div className="related">
-          <div className="muted small">PR collegate ({link.related.length})</div>
-          {link.related.map((p) => (
-            <PrLine key={p.id} pr={p} compact onChanged={onChanged} />
-          ))}
-        </div>
+      {editing ? (
+        <RelatedEditor link={link} onChanged={onChanged} />
+      ) : (
+        (link.related.length > 0 || link.excluded.length > 0) && (
+          <div className="related">
+            <div className="muted small">
+              PR collegate ({link.related.length})
+              {link.excluded.length > 0 && ` · ${link.excluded.length} escluse`}
+            </div>
+            {link.related.map((p) => (
+              <div key={p.id} className="related-item">
+                <PrLine pr={p} compact onChanged={onChanged} />
+                {p.source === "manual" && <span className="muted small">aggiunta a mano</span>}
+              </div>
+            ))}
+          </div>
+        )
       )}
       <footer className="muted small">
         creato {time(link.created_at)}
         {archived && ` · archiviato ${time(link.archived_at)}, non più controllato`}
       </footer>
     </article>
+  );
+}
+
+/** 1. Change the Asana task of a link. */
+function TaskEditor({ link, onChanged }: { link: Link; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+
+  const pick = async (t: AsanaTask | null) => {
+    if (!t || t.gid === link.task.gid) return;
+    setBusy(true);
+    try {
+      await api.changeLinkTask(link.id, t.gid);
+      toast("success", `Task cambiato in «${t.name}»`);
+      onChanged();
+    } catch (e) {
+      toast("error", String(e), 6000);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const options = link.project?.asana_projects ?? [];
+  const chooseProject = async (gid: string) => {
+    if (!gid) return;
+    setBusy(true);
+    try {
+      await api.setLinkAsanaProject(link.id, gid);
+      onChanged();
+    } catch (e) {
+      toast("error", String(e), 6000);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="edit-box">
+      {options.length > 0 && (
+        <div className="row tight">
+          <span className="small">Il task sta nel progetto Asana</span>
+          <select
+            value={link.asana_project?.gid ?? ""}
+            onChange={(e) => chooseProject(e.target.value)}
+            disabled={busy}
+          >
+            {!link.asana_project && <option value="">— scegli —</option>}
+            {options.map((a) => (
+              <option key={a.gid} value={a.gid}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      <div className="muted small">
+        Cambia task Asana: le azioni ancora in attesa passano al nuovo task, quelle già eseguite
+        restano dove sono.
+      </div>
+      <TaskPicker value={null} onChange={pick} disabled={busy} />
+    </div>
+  );
+}
+
+/** 2 and 3. Add a related PR by hand, remove one, put an excluded one back. */
+function RelatedEditor({ link, onChanged }: { link: Link; onChanged: () => void }) {
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const run = async (fn: () => Promise<unknown>, ok?: string) => {
+    setBusy(true);
+    try {
+      await fn();
+      if (ok) toast("success", ok);
+      onChanged();
+      return true;
+    } catch (e) {
+      toast("error", String(e), 6000);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const add = async () => {
+    if (!input.trim()) return;
+    if (await run(() => api.addRelatedPr(link.id, input.trim()), "PR collegata aggiunta")) setInput("");
+  };
+
+  return (
+    <div className="related edit-box">
+      <div className="muted small">PR collegate ({link.related.length})</div>
+      {link.related.map((p) => (
+        <div key={p.id} className="related-item">
+          <PrLine pr={p} compact />
+          <span className="muted small">{p.source === "manual" ? "aggiunta a mano" : "dalla descrizione"}</span>
+          <button
+            className="ghost small"
+            disabled={busy}
+            onClick={() => run(() => api.removeRelatedPr(link.id, p.id))}
+            title={
+              p.source === "body"
+                ? "Non verrà più seguita, anche se la descrizione continua a citarla"
+                : "Non verrà più seguita"
+            }
+          >
+            Togli
+          </button>
+        </div>
+      ))}
+      {link.excluded.length > 0 && (
+        <>
+          <div className="muted small">Escluse (citate nella descrizione, non seguite)</div>
+          {link.excluded.map((p) => (
+            <div key={p.id} className="related-item excluded">
+              <PrLine pr={p} compact />
+              <button
+                className="ghost small"
+                disabled={busy}
+                onClick={() => run(() => api.restoreRelatedPr(link.id, p.id))}
+              >
+                Rimetti
+              </button>
+            </div>
+          ))}
+        </>
+      )}
+      <div className="row tight">
+        <input
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && add()}
+          placeholder="Aggiungi una PR collegata: URL o owner/repo#123"
+          disabled={busy}
+        />
+        <button onClick={add} disabled={busy || !input.trim()}>
+          {busy ? "…" : "Aggiungi"}
+        </button>
+      </div>
+    </div>
   );
 }

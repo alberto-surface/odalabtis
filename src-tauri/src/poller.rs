@@ -346,9 +346,18 @@ pub fn ingest(
                         state: &snap.state,
                         previous_state: c.previous().unwrap_or(""),
                     };
-                    let resolved = rules::resolve(&action, &ctx);
-                    store::insert_action(&tx, event_id, &f.task_gid, &resolved, dry_run, now)?;
-                    out.actions += 1;
+                    match rules::resolve(&action, &ctx, f.asana_project_gid.as_deref()) {
+                        Ok(Some(resolved)) => {
+                            store::insert_action(&tx, event_id, &f.task_gid, &resolved, dry_run, now)?;
+                            out.actions += 1;
+                        }
+                        // E.g. no section chosen for this link's project.
+                        Ok(None) => {}
+                        Err(reason) => {
+                            store::insert_failed_action(&tx, event_id, &f.task_gid, &action, &reason, now)?;
+                            out.actions += 1;
+                        }
+                    }
                 }
             }
         }
@@ -450,7 +459,7 @@ mod tests {
         let pid = save_project(
             &conn,
             None,
-            &ProjectData { name: "App", main: &app, subs: &[], asana_project: None },
+            &ProjectData { name: "App", main: &app, subs: &[], asana_projects: &[] },
             "t0",
         )
         .unwrap();
@@ -501,7 +510,7 @@ mod tests {
 
         let conn = db::memory();
         let repo = RepoRef::new("acme", "api");
-        let pid = save_project(&conn, None, &ProjectData { name: "App", main: &repo, subs: &[], asana_project: None }, "t0")
+        let pid = save_project(&conn, None, &ProjectData { name: "App", main: &repo, subs: &[], asana_projects: &[] }, "t0")
             .unwrap();
         save_state_rules(
             &conn,
@@ -528,5 +537,53 @@ mod tests {
         assert_eq!(ev.action_summary.as_deref(), Some("commento: acme/api#1: aperta → mergiata"));
 
         assert_eq!(store::archive_finished_links(&conn, "t3").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn move_section_follows_the_link_asana_project() {
+        use crate::asana::types::AsanaRef;
+        use crate::projects::{save_project, save_rules, ProjectData, Rule};
+        use crate::refs::RepoRef;
+        use crate::rules::{Action, SectionTarget};
+
+        let conn = db::memory();
+        let repo = RepoRef::new("acme", "api");
+        let asana = [AsanaRef { gid: "A".into(), name: "Backend".into() }, AsanaRef { gid: "B".into(), name: "Frontend".into() }];
+        let pid = save_project(&conn, None, &ProjectData { name: "App", main: &repo, subs: &[], asana_projects: &asana }, "t0")
+            .unwrap();
+        let target = |p: &str, s: &str| SectionTarget {
+            project_gid: p.into(),
+            project_name: p.into(),
+            section_gid: s.into(),
+            section_name: format!("QA-{p}"),
+        };
+        save_rules(
+            &conn,
+            pid,
+            &[Rule { label: "qa".into(), on: "added".into(), action: Action::MoveSection { sections: vec![target("A", "1")] } }],
+            "t0",
+        )
+        .unwrap();
+
+        // Three links on the same PR: in A, in B (no section chosen), none.
+        let pr_id = store::upsert_pr_ref(&conn, &PrRef::new("acme", "api", 1)).unwrap();
+        let mk = |gid: &str| AsanaTask { gid: gid.into(), name: gid.into(), permalink_url: None, completed: false };
+        let in_a = store::create_link(&conn, pr_id, &mk("1"), "t0").unwrap();
+        store::set_link_asana_project(&conn, in_a, Some(&asana[0])).unwrap();
+        let in_b = store::create_link(&conn, pr_id, &mk("2"), "t0").unwrap();
+        store::set_link_asana_project(&conn, in_b, Some(&asana[1])).unwrap();
+        store::create_link(&conn, pr_id, &mk("3"), "t0").unwrap();
+
+        ingest(&conn, &store::get_pr(&conn, pr_id).unwrap(), &pull(&[], "open", ""), None, "t1").unwrap();
+        let out = ingest(&conn, &store::get_pr(&conn, pr_id).unwrap(), &pull(&["qa"], "open", ""), None, "t2").unwrap();
+        assert_eq!(out, IngestOutcome { events: 3, actions: 2 }, "B: no section, nothing planned");
+
+        let events = store::list_events(&conn, 10).unwrap();
+        let by_task = |t: &str| events.iter().find(|e| e.task_name.as_deref() == Some(t)).unwrap();
+        assert_eq!(by_task("1").action_summary.as_deref(), Some("sposta in «QA-A» (A)"));
+        assert_eq!(by_task("1").action_status.as_deref(), Some("dry_run"));
+        assert!(by_task("2").action_status.is_none());
+        assert_eq!(by_task("3").action_status.as_deref(), Some("failed"));
+        assert!(by_task("3").action_error.as_deref().unwrap().contains("progetto Asana"));
     }
 }

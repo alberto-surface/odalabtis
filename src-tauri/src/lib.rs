@@ -82,6 +82,10 @@ pub fn run() {
             commands::create_link,
             commands::list_links,
             commands::reopen_pr,
+            commands::change_link_task,
+            commands::add_related_pr,
+            commands::remove_related_pr,
+            commands::restore_related_pr,
             commands::count_archived_links,
             commands::archive_link,
             commands::restore_link,
@@ -103,7 +107,9 @@ pub fn run() {
             commands::list_state_rules,
             commands::save_state_rules,
             commands::search_asana_projects,
-            commands::asana_project_details,
+            commands::asana_projects_details,
+            commands::project_for_pr,
+            commands::set_link_asana_project,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

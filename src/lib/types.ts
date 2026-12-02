@@ -81,9 +81,18 @@ export interface Link {
   created_at: string;
   archived_at: string | null;
   task: { gid: string; name: string; permalink_url: string | null };
-  project: { id: number; name: string } | null;
+  project: { id: number; name: string; asana_projects: AsanaRef[] } | null;
+  /** Where the task is followed: decides the section for «Sposta in sezione». */
+  asana_project: AsanaRef | null;
   pr: Pr;
-  related: Pr[];
+  related: RelatedPr[];
+  /** Cited in the description but removed by hand: not followed. */
+  excluded: Pr[];
+}
+
+export interface RelatedPr extends Pr {
+  /** "body": cited in the main PR's description; "manual": added by hand. */
+  source: "body" | "manual";
 }
 
 export type EventKind =
@@ -130,8 +139,8 @@ export interface RepoRow {
 export interface Project {
   id: number;
   name: string;
-  asana_project_gid: string | null;
-  asana_project_name: string | null;
+  /** The Asana projects the project's tasks live in; each link picks one. */
+  asana_projects: AsanaRef[];
   repos: RepoRow[];
 }
 
@@ -140,8 +149,7 @@ export interface ProjectInput {
   name: string;
   main_repo: string;
   sub_repos: string[];
-  asana_project_gid: string | null;
-  asana_project_name: string | null;
+  asana_projects: AsanaRef[];
 }
 
 export interface ProjectLabel {
@@ -161,9 +169,16 @@ export type Action =
       option_gid: string;
       option_name: string;
     }
-  | { type: "move_section"; section_gid: string; section_name: string }
+  | { type: "move_section"; sections: SectionTarget[] }
   | { type: "complete" }
   | { type: "reopen" };
+
+export interface SectionTarget {
+  project_gid: string;
+  project_name: string;
+  section_gid: string;
+  section_name: string;
+}
 
 export type RuleOn = "added" | "removed";
 
@@ -188,7 +203,8 @@ export interface StateRule {
   archive: boolean;
 }
 
-export interface AsanaProjectDetails {
-  sections: AsanaRef[];
+/** Sections per Asana project, enum fields of all of them. */
+export interface AsanaProjectsDetails {
+  projects: { gid: string; sections: AsanaRef[] }[];
   enum_fields: { gid: string; name: string; options: AsanaRef[] }[];
 }

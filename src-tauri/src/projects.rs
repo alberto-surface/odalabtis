@@ -1,6 +1,7 @@
-//! SQL for projects (main repo + sub repos + Asana project), the cached
+//! SQL for projects (main repo + sub repos + Asana projects), the cached
 //! GitHub labels of their repos, and the per-label rules.
 
+use crate::asana::types::AsanaRef;
 use crate::error::{AppError, AppResult};
 use crate::refs::RepoRef;
 use crate::rules::Action;
@@ -21,8 +22,8 @@ pub struct RepoRow {
 pub struct ProjectRow {
     pub id: i64,
     pub name: String,
-    pub asana_project_gid: Option<String>,
-    pub asana_project_name: Option<String>,
+    /// The Asana projects the project's tasks live in. A link picks one.
+    pub asana_projects: Vec<AsanaRef>,
     pub repos: Vec<RepoRow>,
 }
 
@@ -36,7 +37,7 @@ pub struct ProjectData<'a> {
     pub name: &'a str,
     pub main: &'a RepoRef,
     pub subs: &'a [RepoRef],
-    pub asana_project: Option<(&'a str, &'a str)>,
+    pub asana_projects: &'a [AsanaRef],
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -104,17 +105,23 @@ fn repos_of(conn: &Connection, project_id: i64) -> AppResult<Vec<RepoRow>> {
     Ok(rows)
 }
 
-pub fn get_project(conn: &Connection, id: i64) -> AppResult<ProjectRow> {
-    let (name, gid, aname) = conn.query_row(
-        "SELECT name, asana_project_gid, asana_project_name FROM projects WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+pub fn asana_projects_of(conn: &Connection, project_id: i64) -> AppResult<Vec<AsanaRef>> {
+    let mut stmt = conn.prepare(
+        "SELECT asana_project_gid, asana_project_name FROM project_asana_projects
+         WHERE project_id = ?1 ORDER BY position",
     )?;
+    let rows = stmt
+        .query_map([project_id], |r| Ok(AsanaRef { gid: r.get(0)?, name: r.get(1)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn get_project(conn: &Connection, id: i64) -> AppResult<ProjectRow> {
+    let name = conn.query_row("SELECT name FROM projects WHERE id = ?1", [id], |r| r.get(0))?;
     Ok(ProjectRow {
         id,
         name,
-        asana_project_gid: gid,
-        asana_project_name: aname,
+        asana_projects: asana_projects_of(conn, id)?,
         repos: repos_of(conn, id)?,
     })
 }
@@ -146,13 +153,11 @@ pub fn save_project(
     }
 
     let tx = conn.unchecked_transaction()?;
-    let (agid, aname) = data.asana_project.unzip();
     let id = match id {
         Some(id) => {
             let n = tx.execute(
-                "UPDATE projects SET name = ?2, asana_project_gid = ?3, asana_project_name = ?4
-                 WHERE id = ?1",
-                params![id, data.name.trim(), agid, aname],
+                "UPDATE projects SET name = ?2 WHERE id = ?1",
+                params![id, data.name.trim()],
             )?;
             if n == 0 {
                 return Err(AppError::msg("progetto non trovato"));
@@ -161,9 +166,8 @@ pub fn save_project(
         }
         None => {
             tx.execute(
-                "INSERT INTO projects (name, asana_project_gid, asana_project_name, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![data.name.trim(), agid, aname, now],
+                "INSERT INTO projects (name, created_at) VALUES (?1, ?2)",
+                params![data.name.trim(), now],
             )?;
             let id = tx.last_insert_rowid();
             for state in DEFAULT_DONE_STATES {
@@ -176,6 +180,20 @@ pub fn save_project(
             id
         }
     };
+
+    tx.execute("DELETE FROM project_asana_projects WHERE project_id = ?1", [id])?;
+    let mut seen: Vec<&str> = Vec::new();
+    for a in data.asana_projects {
+        if seen.contains(&a.gid.as_str()) {
+            continue;
+        }
+        seen.push(&a.gid);
+        tx.execute(
+            "INSERT INTO project_asana_projects (project_id, asana_project_gid, asana_project_name, position)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, a.gid, a.name, seen.len() as i64],
+        )?;
+    }
 
     tx.execute("DELETE FROM project_repos WHERE project_id = ?1", [id])?;
     for (pos, r) in repos.iter().enumerate() {
@@ -294,6 +312,26 @@ pub fn project_labels(conn: &Connection, project_id: i64) -> AppResult<Vec<Proje
 
 // ------------------------------------------------------------------ rules
 
+/// A rule's action against the project's Asana projects: sections and
+/// fields need at least one, and a section target must be for one of them.
+fn check_action(action: &Action, asana: &[AsanaRef]) -> Result<(), String> {
+    action.validate()?;
+    if action.needs_asana_project() && asana.is_empty() {
+        return Err("per sezioni e campi il progetto deve avere almeno un progetto Asana".into());
+    }
+    if let Action::MoveSection { sections } = action {
+        for t in sections {
+            if !asana.iter().any(|a| a.gid == t.project_gid) {
+                return Err(format!(
+                    "la sezione «{}» è di «{}», che non è tra i progetti Asana del progetto",
+                    t.section_name, t.project_name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn list_rules(conn: &Connection, project_id: i64) -> AppResult<Vec<Rule>> {
     let mut stmt = conn.prepare(
         "SELECT label, on_change, action FROM label_rules WHERE project_id = ?1
@@ -312,22 +350,12 @@ pub fn list_rules(conn: &Connection, project_id: i64) -> AppResult<Vec<Rule>> {
 /// Replaces every rule of the project. Noop rules are not stored: a
 /// missing rule already means noop.
 pub fn save_rules(conn: &Connection, project_id: i64, rules: &[Rule], now: &str) -> AppResult<()> {
-    let has_asana: bool = conn.query_row(
-        "SELECT asana_project_gid IS NOT NULL FROM projects WHERE id = ?1",
-        [project_id],
-        |r| r.get(0),
-    )?;
+    let asana = asana_projects_of(conn, project_id)?;
     for r in rules {
         if r.on != "added" && r.on != "removed" {
             return Err(AppError::msg(format!("evento non valido: {}", r.on)));
         }
-        r.action.validate().map_err(|e| AppError::msg(format!("«{}»: {e}", r.label)))?;
-        if r.action.needs_asana_project() && !has_asana {
-            return Err(AppError::msg(format!(
-                "«{}»: per sezioni e campi il progetto deve essere associato a un progetto Asana",
-                r.label
-            )));
-        }
+        check_action(&r.action, &asana).map_err(|e| AppError::msg(format!("«{}»: {e}", r.label)))?;
     }
 
     let tx = conn.unchecked_transaction()?;
@@ -386,21 +414,12 @@ pub fn save_state_rules(
     rules: &[StateRule],
     now: &str,
 ) -> AppResult<()> {
-    let has_asana: bool = conn.query_row(
-        "SELECT asana_project_gid IS NOT NULL FROM projects WHERE id = ?1",
-        [project_id],
-        |r| r.get(0),
-    )?;
+    let asana = asana_projects_of(conn, project_id)?;
     for r in rules {
         if !STATES.contains(&r.state.as_str()) {
             return Err(AppError::msg(format!("stato non valido: {}", r.state)));
         }
-        r.action.validate().map_err(|e| AppError::msg(format!("stato {}: {e}", r.state)))?;
-        if r.action.needs_asana_project() && !has_asana {
-            return Err(AppError::msg(
-                "per sezioni e campi il progetto deve essere associato a un progetto Asana",
-            ));
-        }
+        check_action(&r.action, &asana).map_err(|e| AppError::msg(format!("stato {}: {e}", r.state)))?;
     }
 
     let tx = conn.unchecked_transaction()?;
@@ -453,13 +472,13 @@ mod tests {
         RemoteLabel { name: name.into(), color: Some("00ff00".into()), description: None }
     }
 
+    fn aref(gid: &str, name: &str) -> AsanaRef {
+        AsanaRef { gid: gid.into(), name: name.into() }
+    }
+
     fn project(conn: &Connection, name: &str, main: &RepoRef, subs: &[RepoRef], asana: bool) -> AppResult<i64> {
-        save_project(
-            conn,
-            None,
-            &ProjectData { name, main, subs, asana_project: asana.then_some(("55", "Dev")) },
-            NOW,
-        )
+        let ap = if asana { vec![aref("55", "Dev"), aref("66", "Ops"), aref("55", "Dev")] } else { vec![] };
+        save_project(conn, None, &ProjectData { name, main, subs, asana_projects: &ap }, NOW)
     }
 
     #[test]
@@ -472,7 +491,8 @@ mod tests {
         let p = get_project(&conn, id).unwrap();
         assert_eq!(p.repos.len(), 2, "duplicate sub repo collapsed");
         assert!(p.repos[0].is_main);
-        assert_eq!(p.asana_project_name.as_deref(), Some("Dev"));
+        let names: Vec<&str> = p.asana_projects.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Dev", "Ops"], "in order, duplicates dropped");
         assert_eq!(project_for_repo(&conn, "Acme", "Lib").unwrap(), Some((id, "App".into())));
         assert_eq!(project_for_repo(&conn, "acme", "other").unwrap(), None);
 
@@ -481,10 +501,10 @@ mod tests {
         assert_eq!(list_projects(&conn).unwrap().len(), 1, "failed save rolled back");
 
         // Update: drop the sub repo, detach Asana.
-        save_project(&conn, Some(id), &ProjectData { name: "App 2", main: &app, subs: &[], asana_project: None }, NOW)
+        save_project(&conn, Some(id), &ProjectData { name: "App 2", main: &app, subs: &[], asana_projects: &[] }, NOW)
             .unwrap();
         let p = get_project(&conn, id).unwrap();
-        assert_eq!((p.name.as_str(), p.repos.len(), p.asana_project_gid), ("App 2", 1, None));
+        assert_eq!((p.name.as_str(), p.repos.len(), p.asana_projects.len()), ("App 2", 1, 0));
 
         delete_project(&conn, id).unwrap();
         assert!(project_for_repo(&conn, "acme", "app").unwrap().is_none());
@@ -530,13 +550,24 @@ mod tests {
         assert_eq!(find_rule(&conn, id, "QA", "added").unwrap(), Some(Action::Comment { text: "in QA".into() }));
         assert_eq!(find_rule(&conn, id, "qa", "removed").unwrap(), None);
 
-        let needs_asana = vec![Rule {
+        let mv = |project: &str| Rule {
             label: "qa".into(),
             on: "added".into(),
-            action: Action::MoveSection { section_gid: "1".into(), section_name: "QA".into() },
-        }];
-        assert!(save_rules(&conn, id, &needs_asana, NOW).is_err());
+            action: Action::MoveSection {
+                sections: vec![crate::rules::SectionTarget {
+                    project_gid: project.into(),
+                    project_name: "P".into(),
+                    section_gid: "1".into(),
+                    section_name: "QA".into(),
+                }],
+            },
+        };
+        assert!(save_rules(&conn, id, &[mv("55")], NOW).is_err(), "no Asana project");
         assert_eq!(list_rules(&conn, id).unwrap().len(), 2, "rejected save leaves rules alone");
+
+        let with_asana = project(&conn, "Asana", &RepoRef::new("acme", "x"), &[], true).unwrap();
+        save_rules(&conn, with_asana, &[mv("66")], NOW).unwrap();
+        assert!(save_rules(&conn, with_asana, &[mv("77")], NOW).is_err(), "section of a foreign project");
 
         let bad = vec![Rule { label: "x".into(), on: "changed".into(), action: Action::Complete }];
         assert!(save_rules(&conn, id, &bad, NOW).is_err());

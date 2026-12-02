@@ -108,6 +108,9 @@ Migrazione 3 (archivio): `links.archived_at`, `links.archive_hold`.
 Migrazione 4: `state_rules(project_id, state, action JSON, archive)`.
 Migrazione 5: `logs(at, level 'info'|'warn'|'error', source, message)`,
 `config.retention_days`.
+Migrazione 6: `link_related_excluded(link_id, pr_id)`.
+Migrazione 7: `project_asana_projects(project_id, asana_project_gid, name, position)`
+al posto delle colonne su `projects`; `links.asana_project_gid/name`.
 
 Gli eventi sono **per collegamento** e non per PR, perché è l'unità su cui
 agiranno le regole: la stessa label su una PR condivisa aggiorna due task
@@ -126,8 +129,11 @@ Non riconosco `#123` da solo: è altrettanto spesso una issue. Si può
 aggiungere se nel vostro flusso è la norma (vedi domande). La lista si
 riallinea a ogni lettura della PR principale: se un link viene tolto dalla
 descrizione, la PR collegata esce dal collegamento (ed è un evento).
-Le PR collegate aggiunte a mano (`source = 'manual'`) sono già previste
-nello schema, ma la UI per aggiungerle non c'è ancora.
+Da "Modifica" sulla scheda si aggiungono PR collegate a mano
+(`source = 'manual'`: restano finché non le togli, qualunque cosa dica la
+descrizione) e si tolgono quelle che non servono. Una PR citata nella
+descrizione e tolta a mano finisce in `link_related_excluded`, così il
+riallineamento successivo non la rimette.
 
 ---
 
@@ -138,10 +144,12 @@ nello schema, ma la UI per aggiungerle non c'è ancora.
 | D1 | Da dove vengono le label? | Da GitHub, per il repo principale **e** per i sub repo (submodule). |
 | D2 | Come si raggruppano i repo? | Un **progetto** in Impostazioni: repo principale + elenco sub repo (link GitHub o `owner/repo`; "Rileva submodule" li legge da `.gitmodules`). Un repo sta in un solo progetto. |
 | D3 | Cosa significa "da → a"? | **Per label**: un'azione quando passa da assente a presente (*compare*) e una quando passa da presente ad assente (*sparisce*). Default `noop`. |
-| D4 | Progetto Asana? | Sì: ogni progetto si associa a un progetto Asana, da cui vengono sezioni e campi custom per le azioni. |
+| D4 | Progetto Asana? | ~~Uno per progetto~~ → rivisto in D10. |
 | D5 | Modalità prova? | Sì, globale, attiva di default su una nuova installazione. |
 | D7 | Azioni sugli stati GitHub? | Sì, per progetto: un'azione quando la PR entra in **bozza**, **aperta** (pronta per la review o riaperta), **chiusa** (senza merge), **mergiata**. Ogni stato ha anche il flag **Archivia**: il collegamento va in archivio quando tutte le sue PR sono in uno stato con il flag. Default: mergiata e chiusa (la regola di D6); repo fuori da ogni progetto usano lo stesso default. |
 | D8 | Log? | Due registri: **Attività** (cambi delle PR e azioni Asana) e **Log** tecnico (errori GitHub/Asana, azioni eseguite o fallite, archiviazioni, collegamenti, progetti, impostazioni). Un controllo senza novità non scrive nulla. Entrambi si cancellano dopo **N giorni** (default 30), all'avvio e una volta al giorno; gli eventi con un'azione ancora in attesa non vengono mai cancellati. |
+| D9 | Collegamenti modificabili? | Sì: cambio del task Asana (le azioni in attesa lo seguono, quelle eseguite no), PR collegate aggiunte a mano, PR collegate tolte (se citate nella descrizione restano "escluse" e si possono rimettere). La PR principale **non** si cambia: si elimina e si ricrea il collegamento. |
+| D10 | Progetti Asana (rivede D4) | Un progetto dell'app (es. Gescat) spazia su **più progetti Asana**. Il progetto Asana del **collegamento** si sceglie **sempre a mano** tra quelli del progetto (preselezionato se è uno solo; modificabile da «Modifica»). «Sposta in sezione» ha **una sezione per progetto Asana** («non spostare» ammesso); scegliendone una, gli altri progetti si precompilano con la sezione dallo stesso nome. «Imposta campo» offre i campi a tendina di tutti i progetti (i campi sono dello workspace). |
 | D6 | Quando smette di essere seguito un collegamento? | Quando **tutte** le sue PR (principale + collegate) sono mergiate o chiuse va in **archivio** e non viene più controllato. Finché non lo sono resta in corso, con lo stato di ogni PR e il conteggio "n/m concluse". |
 
 ### Flusso
@@ -165,7 +173,7 @@ nello schema, ma la UI per aggiungerle non c'è ancora.
 | noop | — (non viene salvata: nessuna regola = noop) |
 | commento (template) | `POST /tasks/{gid}/stories` |
 | imposta campo custom (enum) | `PUT /tasks/{gid}` `custom_fields` |
-| sposta in sezione | `POST /sections/{gid}/addTask` |
+| sposta in sezione (una sezione per progetto Asana; si usa quella del progetto del collegamento) | `POST /sections/{gid}/addTask` |
 | completa / riapri | `PUT /tasks/{gid}` `completed` |
 
 Variabili nei commenti: `{label}`, `{pr}`, `{pr_title}`, `{pr_url}`,

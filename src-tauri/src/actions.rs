@@ -57,9 +57,18 @@ async fn execute(http: &reqwest::Client, token: &str, task: &str, action: &Actio
             )
             .await
         }
-        Action::MoveSection { section_gid, .. } => {
-            asana::post(http, token, &format!("/sections/{section_gid}/addTask"), json!({ "task": task }))
-                .await
+        // Resolved at planning time to the one section of the link's project.
+        Action::MoveSection { sections } => {
+            let Some(target) = sections.first() else {
+                return Err(crate::error::AppError::msg("nessuna sezione di destinazione"));
+            };
+            asana::post(
+                http,
+                token,
+                &format!("/sections/{}/addTask", target.section_gid),
+                json!({ "task": task }),
+            )
+            .await
         }
         Action::Complete => {
             asana::put(http, token, &format!("/tasks/{task}"), json!({ "completed": true })).await
