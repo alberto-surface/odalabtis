@@ -1,6 +1,6 @@
 [package]
 name = "odalabtis"
-version = "0.1.0"
+version = "1.0.0"
 description = "Collega PR GitHub e task Asana e tiene allineati i task ai cambi di label"
 authors = ["Al"]
 edition = "2021"
